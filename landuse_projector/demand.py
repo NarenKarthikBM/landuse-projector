@@ -6,22 +6,28 @@ from collections.abc import Mapping
 from pathlib import Path
 
 import numpy as np
+import rasterio
 import yaml
 
-from landuse_projector.io.raster import is_nodata, read_raster
+from landuse_projector.io.raster import is_nodata, read_rows, row_strips, strip_rows
 
 
 def from_map(path: str | Path, n_classes: int) -> list[int]:
     """Counts of codes 1..n_classes in the map at ``path``; nodata cells are excluded."""
-    r = read_raster(path)
-    data = np.asarray(r.data)
-    valid = data[~is_nodata(data, r.nodata)]
-    bad = np.unique(valid[(valid < 1) | (valid > n_classes)])
-    if bad.size:
+    bad: set = set()
+    counts = np.zeros(n_classes + 1, np.int64)
+    with rasterio.open(path) as ds:        # row strips: the same counts without a full map
+        for r0, r1 in row_strips(ds.height, strip_rows(ds.width)):
+            data = read_rows(ds, r0, r1)
+            valid = data[~is_nodata(data, ds.nodata)]
+            out = (valid < 1) | (valid > n_classes)
+            bad.update(np.unique(valid[out]).tolist())
+            if not bad:
+                counts += np.bincount(valid.astype(np.int64), minlength=n_classes + 1)[:n_classes + 1]
+    if bad:
         raise ValueError(
             f"{Path(path).name}: codes outside 1..{n_classes} (and not nodata): "
-            f"{bad.tolist()}")
-    counts = np.bincount(valid.astype(np.int64), minlength=n_classes + 1)
+            f"{sorted(bad)}")
     return [int(c) for c in counts[1:n_classes + 1]]
 
 

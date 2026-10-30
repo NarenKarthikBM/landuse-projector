@@ -191,11 +191,24 @@ def validate_fom(init: Path, obs: Path, sim: Path, out: _OUT = None) -> None:
 def run(config: Path,
         runs: Annotated[int | None, typer.Option(min=1, help="Override the number of runs.")] = None,
         overwrite: Annotated[bool, typer.Option("--overwrite", help="Replace an existing output.")]
-        = False) -> None:
+        = False,
+        memory_budget_gb: Annotated[float | None, typer.Option(
+            min=0.01, help="Memory budget in GB (overrides memory.budget_gb; default 80% of the "
+                           "available RAM).")] = None,
+        scratch: Annotated[Path | None, typer.Option(
+            help="Folder for large-raster scratch files (overrides memory.scratch).")] = None
+        ) -> None:
     """Run an experiment from a YAML config."""
     cfg = ExperimentConfig.from_yaml(config)
     if runs is not None:
         cfg = cfg.with_changes({"runs": runs})
+    memory = {}
+    if memory_budget_gb is not None:
+        memory["budget_gb"] = memory_budget_gb
+    if scratch is not None:
+        memory["scratch"] = scratch.absolute()
+    if memory:
+        cfg = cfg.with_changes({"memory": memory})
 
     def progress(r: RunOutcome) -> None:
         fom = f"  FoM {r.metrics['fom']:.6g}" if "fom" in r.metrics else ""

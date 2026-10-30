@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING
 from landuse_projector import outputs
 from landuse_projector.allocate.cars import run_cars
 from landuse_projector.config import LEASConfig, PrecomputedPotentialConfig
+from landuse_projector.memory import recheck_cars
 from landuse_projector.potential.drivers import list_drivers
 from landuse_projector.potential.leas import run_leas
 from landuse_projector.potential.neighbourhood import prepare_neighbourhood_drivers
@@ -69,6 +70,8 @@ def leas_potential(cfg: ExperimentConfig, ctx: RunContext) -> list[Path] | list[
             pot.neighbourhood_drivers.radii_m, len(cfg.classes), ctx.shared_dir / outputs.SHARED_DRIVERS)
         future = {**future, **predict_map}  # Predict on the start map's shares
     params = pot.to_params(seed=ctx.seed_potential, n_drivers=len(list_drivers(drivers)))
+    if ctx.memory is not None:
+        params.threads = ctx.memory.threads("leas", params.threads)
     if pot.per_transition:
         pairs = run_pair_potentials(cfg.calibration.t0, cfg.calibration.t1, drivers,
                                     ctx.maps_dir, params, cfg.allocation.transition_matrix,
@@ -84,7 +87,7 @@ def leas_potential(cfg: ExperimentConfig, ctx: RunContext) -> list[Path] | list[
     else:
         raise ValueError("LEAS input 'expansion' needs the expansion map, which was not made")
     res = run_leas(train_map, drivers, ctx.maps_dir, params, future=future or None,
-                   class_names=cfg.classes)
+                   class_names=cfg.classes, large=ctx.large("leas"))
     outputs.write_driver_importance(ctx.model_dir / "driver_importance.csv", res.contributions,
                                     res.drivers, cfg.classes)
     outputs.write_training(ctx.model_dir / "training.csv", res.positives, res.negatives, res.rmse,
@@ -119,8 +122,20 @@ def cars_allocator(cfg: ExperimentConfig, ctx: RunContext, bands: list[Path] | l
         for cb in callbacks:
             cb(state)
 
+    large = ctx.large("cars")
+    if ctx.memory is not None and not large:
+        large = recheck_cars(ctx.memory, cfg, bands)
+    scratch = None
+    if large and ctx.memory is not None and ctx.memory.scratch is not None:
+        scratch = ctx.memory.scratch / f"cars_{ctx.run_dir.name}"
     res = run_cars(alloc.start, bands, ctx.maps_dir, params,
-                   constraint_path=alloc.restrict, on_iteration=on_iteration if callbacks else None)
+                   constraint_path=alloc.restrict, on_iteration=on_iteration if callbacks else None,
+                   large=large, scratch=scratch)
+    if scratch is not None:
+        try:
+            scratch.parent.rmdir()       # the scratch folder, once no run uses it
+        except OSError:
+            pass
     if writer is not None:
         writer.finish()
     outputs.write_transitions(ctx.model_dir / "transitions.csv", [s.tally for s in res.stages],

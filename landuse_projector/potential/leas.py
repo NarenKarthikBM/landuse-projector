@@ -11,11 +11,13 @@ from typing import Literal
 
 import numpy as np
 
-from landuse_projector.io.raster import Grid, read_raster, write_raster
+from landuse_projector.io.raster import Grid, RasterWriter, raster_info, read_raster, write_raster
 from landuse_projector.outputs import PROGRESS_LOGGER, ClassNames, potential_name
 from landuse_projector.potential.drivers import (
     DriverStack,
+    WindowedDrivers,
     load_drivers,
+    open_drivers,
     predict_features,
     train_features,
 )
@@ -27,6 +29,7 @@ from landuse_projector.potential.sampling import (
     balance_rows,
     draw_int30,
     sample_map,
+    sample_raster,
 )
 from landuse_projector.rng import UniformStream, make_stream
 
@@ -102,18 +105,25 @@ def _map_list(map_path) -> list[tuple[Path, float]]:
 
 
 def _sample_maps(maps: list[tuple[Path, float]], rate: float,
-                 stream: UniformStream) -> tuple[Grid, SampleSet]:
-    """Sample every map on the first map's grid and merge the samples."""
+                 stream: UniformStream, large: bool = False) -> tuple[Grid, SampleSet]:
+    """Sample every map on the first map's grid and merge the samples (``large``: read in strips)."""
     top = max(w for _, w in maps)
     grid = None
     parts: list[SampleSet] = []
     for p, w in maps:
-        r = read_raster(p)
+        if large:
+            g = raster_info(p).grid
+        else:
+            r = read_raster(p)
+            g = r.grid
         if grid is None:
-            grid = r.grid
-        elif not r.grid.same_as(grid):
+            grid = g
+        elif not g.same_as(grid):
             raise ValueError(f"map {p} is not on the grid of {maps[0][0]}")
-        parts.append(sample_map(r.data, r.nodata, rate * w / top, stream))
+        if large:
+            parts.append(sample_raster(p, rate * w / top, stream))
+        else:
+            parts.append(sample_map(r.data, r.nodata, rate * w / top, stream))
     k = max(s.k_max for s in parts)
 
     def cat(name):
@@ -150,7 +160,7 @@ def _contribution(model, X: np.ndarray, y: np.ndarray,
     return base, noise, contrib
 
 
-def _predict_bands(stack: DriverStack, forests: list[HardVoteForest | BoostedModel],
+def _predict_bands(stack: DriverStack | WindowedDrivers, forests: list[HardVoteForest | BoostedModel],
                    use_future: bool, high_precision: bool,
                    shape: tuple[int, int]) -> list[np.ndarray]:
     """One (H, W) band per model."""
@@ -180,13 +190,43 @@ def _write_bands(bands: list[np.ndarray], out_dir: Path, names: ClassNames, base
             for k, b in enumerate(bands, 1)]
 
 
+def _predict_to_files(stack: WindowedDrivers, forests: list[HardVoteForest | BoostedModel],
+                      use_future: bool, high_precision: bool, out_dir: Path, names: ClassNames,
+                      baseline: bool, grid: Grid) -> list[Path]:
+    """:func:`_predict_bands` then :func:`_write_bands`, one row block at a time."""
+    h, w = grid.height, grid.width
+    dtype, nodata = ("float64", HP_NODATA) if high_precision else ("uint8", 0)
+    writers = [RasterWriter(out_dir / potential_name(k, names, baseline), grid, dtype, nodata)
+               for k in range(1, len(forests) + 1)]
+    try:
+        step = max(1, PREDICT_BLOCK_CELLS // max(w, 1))
+        for r0 in range(0, h, step):
+            r1 = min(h, r0 + step)
+            X, valid = predict_features(stack, use_future, slice(r0, r1))
+            idx = np.flatnonzero(valid)
+            Xv = X[valid]
+            for wr, model in zip(writers, forests, strict=True):
+                band = (np.full((r1 - r0) * w, HP_NODATA, np.float64) if high_precision
+                        else np.zeros((r1 - r0) * w, np.uint8))
+                if idx.size:
+                    p = model.predict_share(Xv)
+                    band[idx] = p if high_precision else np.trunc(254.0 * p + 1.0).astype(np.uint8)
+                wr.write(r0, band.reshape(r1 - r0, w))
+    finally:
+        paths = [wr.close() for wr in writers]
+        stack.release()
+    return paths
+
+
 def run_leas(map_path, driver_folder, out_dir: Path, params: LEASParams,
              future: dict[str, Path] | None = None, class_names: ClassNames = None,
-             log: Callable[[str], None] | None = None) -> LEASResult:
+             log: Callable[[str], None] | None = None, large: bool = False) -> LEASResult:
     """Fit and predict the development potential; writes only the potential rasters to ``out_dir``.
 
     Without ``future`` the bands are ``potential_<k>``. With ``future`` the bands from the
     calibration drivers are ``potential_baseline_<k>`` and the future ones ``potential_<k>``.
+    ``large`` reads the maps and drivers block by block and never holds a full map; the outputs
+    are the same.
     """
     lines: list[str] = []
     progress = logging.getLogger(PROGRESS_LOGGER)
@@ -201,7 +241,7 @@ def run_leas(map_path, driver_folder, out_dir: Path, params: LEASParams,
     maps = _map_list(map_path)
     stream = make_stream(params.rng, params.seed)
 
-    grid, s = _sample_maps(maps, params.sample_rate, stream)
+    grid, s = _sample_maps(maps, params.sample_rate, stream, large)
     k_max = s.k_max
     if k_max < 1:
         raise ValueError("the LEAS map has no class cell")
@@ -209,13 +249,18 @@ def run_leas(map_path, driver_folder, out_dir: Path, params: LEASParams,
         raise NotImplementedError("a map with max 2 and no sample of value 1 is not supported")
     say(f"Sampling Number: {s.rows.size}")
 
-    stack = load_drivers(driver_folder, grid, future, params.edge_offbyone, params.min_clamp_9998)
+    opener = open_drivers if large else load_drivers
+    stack = opener(driver_folder, grid, future, params.edge_offbyone, params.min_clamp_9998)
     names = [p.name for p in stack.paths]
     nj = len(names)
     for j in range(nj):
         say(f" Result -> min max: {_g(stack.vmin[j])},{_g(stack.vmax[j])}")
 
-    X, invalid, outside = train_features(stack, s.rows, s.cols)
+    # Samples and background in one read of the drivers.
+    n_s = s.rows.size
+    X_all, inv_all, out_all = train_features(stack, np.concatenate([s.rows, s.bg_rows]),
+                                             np.concatenate([s.cols, s.bg_cols]))
+    X, invalid, outside = X_all[:n_s], inv_all[:n_s], out_all[:n_s]
     values = s.values.copy()
     values[outside] = 1
     keep = ~invalid
@@ -224,8 +269,9 @@ def run_leas(map_path, driver_folder, out_dir: Path, params: LEASParams,
     say(f"Valid data : {int(keep.sum())}")
     if values.size == 0:
         raise ValueError("no valid training sample")
-    Xb, inv_b, _ = train_features(stack, s.bg_rows, s.bg_cols)
+    Xb, inv_b = X_all[n_s:], inv_all[n_s:]
     Xb = Xb[~inv_b]
+    del X_all
 
     if params.mtry > nj:
         say(f"Warning: mtry ({params.mtry}) > number of features ({nj}) the program "
@@ -234,7 +280,7 @@ def run_leas(map_path, driver_folder, out_dir: Path, params: LEASParams,
     else:
         fit_params = params
 
-    train_sets = []
+    train_sets = []     # (is_pos, idx) per class; the matrix is built when it is fitted
     positives = np.zeros(k_max, np.int64)
     negatives = np.zeros(k_max, np.int64)
     for k in range(1, k_max + 1):
@@ -250,18 +296,22 @@ def run_leas(map_path, driver_folder, out_dir: Path, params: LEASParams,
             say(f"Add a lot of Backgroud Points for Type {k}")
         else:
             say(f"Add some Backgroud Points for Type {k}")
+        train_sets.append((is_pos, idx))
+
+    def train_set(is_pos: np.ndarray, idx: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         Xk = X.copy()
         yk = is_pos.astype(np.int64)
         swap = idx >= 0
         Xk[swap] = Xb[idx[swap]]
         yk[swap] = 0
-        train_sets.append((Xk, yk))
+        return Xk, yk
 
     models = []
     rmse = np.empty(k_max)
     oob = np.empty(k_max)
     contrib = np.empty((k_max, nj))
-    for k, (Xk, yk) in enumerate(train_sets, 1):
+    for k, (is_pos, idx) in enumerate(train_sets, 1):
+        Xk, yk = train_set(is_pos, idx)
         model = make_model(fit_params, _draw_seed(stream)).fit(Xk, yk)
         models.append(model)
         rmse[k - 1], oob[k - 1] = model.rmse, model.oob_rmse
@@ -272,16 +322,30 @@ def run_leas(map_path, driver_folder, out_dir: Path, params: LEASParams,
         _, _, c = _contribution(model, Xk.astype(np.float64), yk, stream)
         contrib[k - 1] = c
         say("Contribution:, " + ",".join(_g(v) for v in c))
+        del Xk, yk
 
     shape = (grid.height, grid.width)
     hp = params.high_precision
     future_on = bool(stack.future)
+    if large:
+        band_paths = _predict_to_files(stack, models, False, hp, out_dir, class_names, future_on,
+                                       grid)
+        update_paths = (_predict_to_files(stack, models, True, hp, out_dir, class_names, False,
+                                          grid) if future_on else [])
+        return _result(band_paths, update_paths, rmse, oob, contrib, positives, negatives, stack,
+                       lines)
     band_paths = _write_bands(_predict_bands(stack, models, False, hp, shape), out_dir, class_names,
                               future_on, grid, hp)
     update_paths: list[Path] = []
     if future_on:
         update_paths = _write_bands(_predict_bands(stack, models, True, hp, shape), out_dir,
                                     class_names, False, grid, hp)
+    return _result(band_paths, update_paths, rmse, oob, contrib, positives, negatives, stack,
+                   lines)
+
+
+def _result(band_paths, update_paths, rmse, oob, contrib, positives, negatives, stack,
+            lines) -> LEASResult:
     return LEASResult(band_paths, update_paths, rmse, oob, contrib, positives, negatives,
                       [p.stem for p in stack.paths], np.asarray(stack.vmin, np.float64).copy(),
                       np.asarray(stack.vmax, np.float64).copy(), list(stack.nodata), lines)
