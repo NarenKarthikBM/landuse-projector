@@ -1,0 +1,12 @@
+cff-version: 1.2.0
+message: If you use this software, please cite it as below.
+title: Land Use Projector
+type: software
+version: 0.1.0
+license: BSD-3-Clause
+repository-code: "https://github.com/NarenKarthikBM/landuse-projector"
+date-released: 2026-10-29
+authors:
+  - family-names: B M
+    given-names: Naren Karthik
+    email: narenkarthikbm@gmail.com
