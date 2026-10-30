@@ -67,10 +67,16 @@ from landuse_projector.config import (
     LEASConfig,
     PrecomputedPotentialConfig,
 )
+from landuse_projector.evaluate.blockwise import (
+    class_codes,
+    kappa_files,
+    score_run_files,
+    transition_counts_files,
+)
 from landuse_projector.evaluate.kappa import kappa, kappa_arrays
 from landuse_projector.evaluate.scorecard import score_run
-from landuse_projector.evaluate.transitions import transition_counts
-from landuse_projector.io.raster import Grid, is_nodata, read_raster
+from landuse_projector.io.raster import Grid, raster_info, read_raster
+from landuse_projector.memory import MemoryPlan, plan_memory
 from landuse_projector.potential.drivers import list_drivers
 from landuse_projector.potential.rescale import rescale_bands
 from landuse_projector.prep.convert import convert_to_uchar
@@ -113,6 +119,11 @@ class RunContext:
     config_dir: Path | None = None
     stats: dict[str, Any] = field(default_factory=dict)
     expansion_maps: list[tuple[Path, float]] | None = None
+    memory: MemoryPlan | None = None
+
+    def large(self, stage: str) -> bool:
+        """Whether ``stage`` takes its large-raster path (see :mod:`landuse_projector.memory`)."""
+        return self.memory is not None and self.memory.large(stage)
 
     @property
     def maps_dir(self) -> Path:
@@ -181,15 +192,14 @@ def _class_code_problems(cfg: ExperimentConfig, skip: set[Path] = frozenset()) -
         if path in skip:
             continue
         try:
-            r = read_raster(path)
+            codes, nodata = class_codes(path)       # row strips: never a full map
         except Exception as e:
             problems.append(f"{path}: cannot read ({type(e).__name__}: {e})")
             continue
-        codes = np.unique(r.data[~is_nodata(r.data, r.nodata)])
         bad = [c.item() for c in codes if c not in allowed]
         if bad:
             problems.append(f"{path}: codes {bad} are not in classes {sorted(allowed)} "
-                            f"(nodata {r.nodata})")
+                            f"(nodata {nodata})")
     return problems
 
 
@@ -285,6 +295,8 @@ def preflight_problems(cfg: ExperimentConfig) -> list[str]:
             problems.append(f"snapshots.every is set: {_NEED_VIZ}")
 
     problems += _class_code_problems(cfg, skip=unreadable)
+    if start_grid is not None:
+        problems += plan_memory(cfg).problems
     return problems
 
 
@@ -463,6 +475,7 @@ class Experiment:
 
     def __init__(self, config: ExperimentConfig):
         self.config = config
+        self.memory: MemoryPlan = MemoryPlan(budget=0, mode="normal")
 
     @classmethod
     def from_yaml(cls, path: str | Path) -> Experiment:
@@ -487,6 +500,7 @@ class Experiment:
         preflight(cfg)
         if previous is not None:
             _clear_previous(out, previous)
+        self.memory = plan_memory(cfg)
 
         seeds = _replicate_seeds(cfg.seed, cfg.runs)
         out.mkdir(parents=True, exist_ok=True)
@@ -500,6 +514,7 @@ class Experiment:
             **_git_state(),
             "config": cfg.model_dump(mode="json", by_alias=True),
             "runs": [_run_entry(None, r, sd) for r, sd in enumerate(seeds, 1)],
+            "memory_plan": self.memory.record(),
             "files": [],
         }
         record_path = out / outputs.PROVENANCE
@@ -529,6 +544,9 @@ class Experiment:
         potential_fn = registry.get_potential(cfg.potential.method)
         allocator_fn = registry.get_allocator(cfg.allocation.method)
         log.info("preflight passed; %d replicate(s), seed %d, output %s", cfg.runs, cfg.seed, out)
+        memory = self.memory
+        for line in memory.lines():
+            log.info("memory: %s", line)
         n = len(cfg.classes)
         shared = out / SHARED
 
@@ -541,9 +559,12 @@ class Experiment:
             _scope.set("shared")
 
             def expansion(t0: Path, t1: Path, name: str) -> Path:
-                m = land_expansion([t0, t1], shared / outputs.MAPS / name, edge_offbyone=True)[0]
+                big = memory.large("expansion")
+                m = land_expansion([t0, t1], shared / outputs.MAPS / name, edge_offbyone=True,
+                                   large=big)[0]
                 if isinstance(pot, LEASConfig) and pot.expansion_unchanged == "nodata":
-                    os.replace(convert_to_uchar(m, m.parent), m)   # the uchar map under the final name
+                    # the uchar map under the final name
+                    os.replace(convert_to_uchar(m, m.parent, large=big), m)
                 log.info("expansion map %s from %s -> %s", m.name, Path(t0).name, Path(t1).name)
                 return m
 
@@ -570,8 +591,7 @@ class Experiment:
             start_counts = demand_mod.from_map(start_map, n)
         stages, why = cfg.demand.stages, None
         if stages == "auto":
-            calib = transition_counts(read_raster(cfg.calibration.t0).data,
-                                      read_raster(cfg.calibration.t1).data, n)
+            calib = transition_counts_files(cfg.calibration.t0, cfg.calibration.t1, n)
             stages, why = demand_mod.auto_stages(start_counts, target, calib,
                                                  getattr(cfg.allocation, "transition_matrix", [[1] * n] * n))
             log.info("demand.stages auto: %s", why)
@@ -587,7 +607,7 @@ class Experiment:
             return RunContext(index=index, seed_potential=sp, seed_allocation=sa, run_dir=run_dir,
                               shared_dir=shared, expansion_map=expansion_map,
                               on_iteration=on_iteration, config_dir=cfg.config_dir,
-                              expansion_maps=expansion_maps)
+                              expansion_maps=expansion_maps, memory=memory)
 
         def potential(ctx: RunContext) -> list:
             bands = list(potential_fn(cfg, ctx))
@@ -628,7 +648,8 @@ class Experiment:
                     seconds = time.perf_counter() - t0
                     log.info("potential done in %.2f s", seconds)
                 sim = Path(allocator_fn(cfg, ctx, bands, demand))
-                metrics, confusion = self._metrics(ctx, sim)
+                metrics, confusion = (self._metrics_large(ctx, sim) if memory.large("evaluate")
+                                      else self._metrics(ctx, sim))
                 if confusion is not None:
                     outputs.write_metrics(ctx.validation_dir / "metrics.csv",
                                           {k: v for k, v in metrics.items() if k != "iterations"})
@@ -674,7 +695,7 @@ class Experiment:
             m["iterations"] = float(ctx.stats["iterations"])
         val = cfg.validate_
         if val.observed is None:
-            tm = transition_counts(read_raster(cfg.allocation.start).data, read_raster(sim).data, n)
+            tm = transition_counts_files(cfg.allocation.start, sim, n)
             for i in range(n):
                 for j in range(n):
                     m[f"transition_{i + 1}_{j + 1}"] = tm[i, j]
@@ -690,6 +711,37 @@ class Experiment:
         else:
             # The same call score_run makes for its census Kappa.
             kr = kappa_arrays(sim_map.data, truth.data, start.nodata, n, sampling="census")
+        return {k: float(v) for k, v in m.items()}, kr.matrix.T
+
+    def _metrics_large(self, ctx: RunContext,
+                       sim: Path) -> tuple[dict[str, float], np.ndarray | None]:
+        """:meth:`_metrics` with the maps read in row strips (the same numbers)."""
+        cfg = self.config
+        val = cfg.validate_
+        if val.observed is None:
+            return self._metrics(ctx, sim)       # transition counts only, already in strips
+        n = len(cfg.classes)
+        m: dict[str, float] = {}
+        if "iterations" in ctx.stats:
+            m["iterations"] = float(ctx.stats["iterations"])
+        start = raster_info(cfg.allocation.start)
+        t = start.grid.transform
+        score = score_run_files(cfg.allocation.start, val.observed, sim, n, start.nodata,
+                                abs(t.a * t.e), val.resolutions)
+        m.update(score)
+        if val.kappa_sampling == "sampled":
+            for name in (sim, val.observed):
+                if raster_info(name).dtype != "uint8":
+                    raise ValueError(f"{name}: Kappa accepts Byte (uint8) maps only")
+            codes, _ = class_codes(val.observed)
+            if codes.size == 0:
+                raise ValueError("no valid cells")
+            kr = kappa_files(sim, val.observed, raster_info(sim).nodata, int(codes.max()),
+                             sampling="sampled", rate=val.kappa_rate,
+                             stream=make_stream("pcg64", ctx.seed_allocation))
+            m.update(kappa=kr.kappa, oa=kr.oa, kappa_census=score["kappa"], oa_census=score["oa"])
+        else:
+            kr = kappa_files(sim, val.observed, start.nodata, n, sampling="census")
         return {k: float(v) for k, v in m.items()}, kr.matrix.T
 
     @staticmethod

@@ -263,7 +263,9 @@ class CARSConfig(_Model):
     transition_matrix: list[list[int]] = Field(
         description="N x N of 0/1, row = from class, column = to class.")
     threads: int = Field(_default(CARSParams, "threads"), ge=1,
-                         description="Thread count. Recorded only.")
+                         description="Thread count. Recorded only on the in-memory path; on the "
+                                     "large-raster path 1 visits tiles on one thread and more run "
+                                     "tiles in parallel (propose, then accept).")
     zone: ZoneConfig | None = Field(None, description="Planning development zone; None = off.")
     direction_rule: Literal["first_iteration", "always"] = Field(
         "first_iteration",
@@ -393,6 +395,18 @@ class SnapshotConfig(_Model):
     gif: bool = Field(True, description="Join the snapshots into a GIF.")
 
 
+class MemoryConfig(_Model):
+    budget_gb: float | None = Field(
+        None, gt=0,
+        description="Memory budget in GB; None = 80% of the available RAM. A stage whose estimated "
+                    "peak exceeds it runs its large-raster path (see landuse_projector.memory).")
+    scratch: ConfigPath | None = Field(
+        None, description="Folder for the large-raster CARS scratch files; None = <output>/scratch.")
+    mode: Literal["auto", "normal", "large"] = Field(
+        "auto", description="'auto' picks each stage's path from the budget; 'normal' and 'large' "
+                            "force every stage (for testing or to override the estimates).")
+
+
 class ExperimentConfig(_Model):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
@@ -404,6 +418,7 @@ class ExperimentConfig(_Model):
     # Named validate_ in Python because BaseModel.validate exists; the YAML key is "validate".
     validate_: ValidateConfig = Field(default_factory=ValidateConfig, alias="validate")
     snapshots: SnapshotConfig = Field(default_factory=SnapshotConfig)
+    memory: MemoryConfig = Field(default_factory=MemoryConfig)
     seed: int = Field(0, ge=0, description="Base seed; each run's seeds are spawned from it.")
     runs: int = Field(1, ge=1, description="Number of runs (replicates).")
     replicate_potential: bool = Field(

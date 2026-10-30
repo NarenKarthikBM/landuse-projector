@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+import shutil
 import warnings
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -11,9 +12,21 @@ from pathlib import Path
 from typing import Literal
 
 import numpy as np
+import rasterio
 
 from landuse_projector.allocate.kernels import KernelConfig, cars_iteration
-from landuse_projector.io.raster import exact_minmax, is_nodata, read_raster, write_raster
+from landuse_projector.allocate.large_kernels import parallel_iteration, tiled_iteration
+from landuse_projector.io.raster import (
+    RasterWriter,
+    exact_minmax,
+    is_nodata,
+    raster_info,
+    read_raster,
+    read_rows,
+    row_strips,
+    strip_rows,
+    write_raster,
+)
 from landuse_projector.outputs import PROGRESS_LOGGER, simulated_name
 from landuse_projector.prep.convert import low_byte
 
@@ -153,11 +166,119 @@ def _seed_for(seed: int, iteration: int) -> int:
     return int(s) & (2**63 - 1)
 
 
+def _band_items(potential_paths, n: int):
+    """``(pair, rows)`` of the potential paths (N, or N rows of N)."""
+    bad = ValueError(f"expected {n} potential paths (or {n} rows of {n} for pairs)")
+    if _is_path(potential_paths) or not isinstance(potential_paths, Sequence):
+        raise bad
+    items = list(potential_paths)
+    if len(items) == n and all(_is_path(x) for x in items):
+        return False, [items]
+    if (len(items) == n
+            and all(isinstance(x, Sequence) and not _is_path(x) and len(x) == n for x in items)
+            and all(_is_path(q) for x in items for q in x)):
+        return True, [list(x) for x in items]
+    raise bad
+
+
+class _Scratch:
+    """Memory-mapped arrays in a scratch folder, removed on close."""
+
+    def __init__(self, folder: Path):
+        self.folder = Path(folder)
+        self.folder.mkdir(parents=True, exist_ok=True)
+
+    def array(self, name: str, shape, dtype) -> np.ndarray:
+        return np.lib.format.open_memmap(self.folder / f"{name}.npy", mode="w+", dtype=dtype,
+                                         shape=tuple(shape))
+
+    def close(self) -> None:
+        shutil.rmtree(self.folder, ignore_errors=True)
+
+
+def _copy_band(path, out: np.ndarray, grid, step: int) -> None:
+    with rasterio.open(path) as ds:
+        if not raster_info(path).grid.same_as(grid):
+            raise ValueError(f"{path}: potential is not on the start map's grid")
+        for r0, r1 in row_strips(grid.height, step):
+            out[r0:r1] = read_rows(ds, r0, r1)
+
+
+def _strip_minmax(mm: np.ndarray, nodata, step: int) -> tuple[float, float]:
+    lo = hi = None
+    for r0, r1 in row_strips(mm.shape[0], step):
+        a = mm[r0:r1]
+        v = a[~is_nodata(a, nodata)]
+        if v.size:
+            lo = v.min() if lo is None else min(lo, v.min())
+            hi = v.max() if hi is None else max(hi, v.max())
+    if lo is None:
+        raise ValueError("no valid cells")
+    return lo.item(), hi.item()
+
+
+def _load_large(potential_paths, n: int, grid, class1_only: bool, sc: _Scratch, step: int):
+    """:func:`_load_potentials` into memory-mapped arrays: ``P`` is ``(R, N, H, W)`` in the
+    bands' own type (R = 1, or N for a pair stack); returns (P, nodata mask, pair, byte)."""
+    pair, rows = _band_items(potential_paths, n)
+    infos = [[raster_info(q) for q in row] for row in rows]
+    for row, irow in zip(rows, infos, strict=True):
+        for q, i in zip(row, irow, strict=True):
+            if not i.grid.same_as(grid):
+                raise ValueError(f"{q}: potential is not on the start map's grid")
+            if i.dtype not in ("uint8", "float64"):
+                raise ValueError(f"{q}: potentials must be uint8 or float64, got {i.dtype}")
+    dtypes = {i.dtype for irow in infos for i in irow}
+    if len(dtypes) != 1:
+        raise ValueError(f"potentials must share one dtype, got {sorted(dtypes)}")
+    dtype = dtypes.pop()
+    nodata = infos[-1][-1].nodata
+    h, w = grid.height, grid.width
+    P = sc.array("potential", (len(rows), n, h, w), dtype)
+    for i, row in enumerate(rows):
+        for k, q in enumerate(row):
+            _copy_band(q, P[i, k], grid, step)
+    if pair and class1_only:
+        tested = [(i, 0) for i in range(len(rows))]
+    elif class1_only:
+        tested = [(0, 0)]
+    else:
+        tested = [(i, k) for i in range(len(rows)) for k in range(n)]
+    mask = sc.array("prob_nodata", (h, w), np.bool_)
+    for r0, r1 in row_strips(h, step):
+        m = np.zeros((r1 - r0, w), bool)
+        if nodata is not None:
+            for i, k in tested:
+                m |= is_nodata(P[i, k, r0:r1], nodata)
+        mask[r0:r1] = m
+    return P, mask, pair, dtype == "uint8"
+
+
 def run_cars(start_path, potential_paths: Sequence[Path] | Sequence[Sequence[Path]], out_dir: Path,
              params: CARSParams, constraint_path=None,
              log: Callable[[str], None] | None = None,
-             on_iteration: Callable[[IterationState], None] | None = None) -> CARSResult:
-    """Run the allocation for every demand row; writes ``out_dir/simulated_<stage>.tif`` only."""
+             on_iteration: Callable[[IterationState], None] | None = None,
+             large: bool = False, scratch: Path | None = None, tile: int = 512) -> CARSResult:
+    """Run the allocation for every demand row; writes ``out_dir/simulated_<stage>.tif`` only.
+
+    ``large`` keeps the maps and potentials in memory-mapped files under ``scratch`` (default
+    ``out_dir/_scratch``, removed at the end) and visits the map tile by tile (``tile`` cells a
+    side): on one thread with ``params.threads == 1``, else tiles in parallel batches (propose,
+    then accept). Results are statistically equivalent to the in-memory path, not identical.
+    """
+    if large:
+        sc = _Scratch(Path(scratch) if scratch is not None else Path(out_dir) / "_scratch")
+        try:
+            return _run(start_path, potential_paths, out_dir, params, constraint_path, log,
+                        on_iteration, sc, tile)
+        finally:
+            sc.close()
+    return _run(start_path, potential_paths, out_dir, params, constraint_path, log, on_iteration,
+                None, tile)
+
+
+def _run(start_path, potential_paths, out_dir, params: CARSParams, constraint_path, log,
+         on_iteration, sc: _Scratch | None, tile: int) -> CARSResult:
     lines: list[str] = []
     progress = logging.getLogger(PROGRESS_LOGGER)
 
@@ -168,12 +289,23 @@ def run_cars(start_path, potential_paths: Sequence[Path] | Sequence[Sequence[Pat
             log(msg)
 
     out_dir = Path(out_dir)
-    start = read_raster(start_path)
-    if start.dtype != "uint8":
-        raise ValueError(f"{start_path}: the start map must be uint8, got {start.dtype}")
-    nd = start.nodata
+    large = sc is not None
+    if large:
+        info = raster_info(start_path)
+        grid, nd, start_dtype = info.grid, info.nodata, info.dtype
+    else:
+        start = read_raster(start_path)
+        grid, nd, start_dtype = start.grid, start.nodata, start.dtype
+    if start_dtype != "uint8":
+        raise ValueError(f"{start_path}: the start map must be uint8, got {start_dtype}")
     valid_nd = None if nd is None or not math.isfinite(nd) else int(low_byte(np.asarray(nd)))
-    lo, hi = exact_minmax(start.data, valid_nd)
+    step = strip_rows(grid.width)
+    if large:
+        cur = sc.array("cur", (grid.height, grid.width), np.uint8)
+        _copy_band(start_path, cur, grid, step)
+        lo, hi = _strip_minmax(cur, valid_nd, step)
+    else:
+        lo, hi = exact_minmax(start.data, valid_nd)
     lulc_min, n = int(lo), int(hi)
     if lulc_min < 1:
         raise ValueError(f"{start_path}: class 0 is not allowed (exact min {lulc_min})")
@@ -187,23 +319,49 @@ def run_cars(start_path, potential_paths: Sequence[Path] | Sequence[Sequence[Pat
         raise ValueError(f"the transition matrix must be {n} x {n}")
     if len(p.demand) < 1 or any(len(r) != n for r in p.demand):
         raise ValueError(f"need at least one demand row of {n} counts")
-    P_in, prob_nodata, pair = _load_potentials(potential_paths, n, start.grid,
-                                               p.prob_nodata_class1_only)
-    policy = np.ones(start.data.shape, np.uint8)
+    if large:
+        P_in, prob_nodata, pair, byte = _load_large(potential_paths, n, grid,
+                                                    p.prob_nodata_class1_only, sc, step)
+    else:
+        P_in, prob_nodata, pair = _load_potentials(potential_paths, n, grid,
+                                                   p.prob_nodata_class1_only)
+    policy = np.ones((1, 1) if large else start.data.shape, np.uint8)
     policy_nodata = -1
     if constraint_path is not None:
-        cr = read_raster(constraint_path)
-        if cr.dtype != "uint8" or not cr.grid.same_as(start.grid):
+        ci = raster_info(constraint_path)
+        if ci.dtype != "uint8" or not ci.grid.same_as(grid):
             raise ValueError(f"{constraint_path}: the constraint must be uint8 on the start grid")
-        policy = cr.data
-        if cr.nodata is not None and math.isfinite(cr.nodata) and 0 <= cr.nodata <= 255:
-            policy_nodata = int(cr.nodata)
+        if large:
+            policy = sc.array("policy", (grid.height, grid.width), np.uint8)
+            _copy_band(constraint_path, policy, grid, step)
+        else:
+            policy = read_raster(constraint_path).data
+        if ci.nodata is not None and math.isfinite(ci.nodata) and 0 <= ci.nodata <= 255:
+            policy_nodata = int(ci.nodata)
 
-    cur = start.data.copy()
-    nxt = np.empty_like(cur)
-    P = np.empty((n,) + cur.shape) if pair else P_in
+    if large:
+        nxt = sc.array("nxt", cur.shape, np.uint8)
+        P = None
+        threads = int(p.threads)
+        if threads > 1:
+            import numba
+            numba.set_num_threads(min(threads, numba.config.NUMBA_NUM_THREADS))
+        arrays = [a.view(np.ndarray) for a in (cur, nxt)]
+        cur, nxt = arrays
+        P_k = P_in.view(np.ndarray)
+        prob_k = prob_nodata.view(np.ndarray)
+        policy = policy.view(np.ndarray)
+    else:
+        cur = start.data.copy()
+        nxt = np.empty_like(cur)
+        P = np.empty((n,) + cur.shape) if pair else P_in
 
     def count(a: np.ndarray) -> np.ndarray:
+        if large:
+            out = np.zeros(n, np.int64)
+            for r0, r1 in row_strips(a.shape[0], step):
+                out += np.bincount(a[r0:r1].ravel(), minlength=n + 1)[1:n + 1]
+            return out
         return np.bincount(a.ravel(), minlength=n + 1)[1:n + 1].astype(np.int64)
 
     counts = count(cur)
@@ -264,7 +422,7 @@ def run_cars(start_path, potential_paths: Sequence[Path] | Sequence[Sequence[Pat
             dev_prev = dev
             if reason is not None:
                 break
-            if pair:
+            if pair and not large:
                 gather_pairs(P_in, cur, lulc_min, n, P)
             cfg = KernelConfig(
                 n=int(p.neighborhood), theta=float(theta), mu=float(p.expansion_coef),
@@ -274,8 +432,16 @@ def run_cars(start_path, potential_paths: Sequence[Path] | Sequence[Sequence[Pat
                 policy_nodata=policy_nodata, uniform15=bool(p.uniform15),
                 normal_sd=float(p.normal_sd), ring8=p.peak_test == "ring8",
                 rng_seed=_seed_for(p.seed, gi))
-            cars_iteration(cur, nxt, P, prob_nodata, policy, counts, demand, gap0, D, w, TM,
-                           seeds_used, tally, cfg)
+            if not large:
+                cars_iteration(cur, nxt, P, prob_nodata, policy, counts, demand, gap0, D, w, TM,
+                               seeds_used, tally, cfg)
+            elif threads == 1:
+                tiled_iteration(cur, nxt, P_k, pair, byte, prob_k, policy, counts, demand, gap0,
+                                D, w, TM, seeds_used, tally, cfg, int(tile))
+            else:
+                parallel_iteration(cur, nxt, P_k, pair, byte, prob_k, policy, counts, demand,
+                                   gap0, D, w, TM, seeds_used, tally, cfg, int(tile),
+                                   max(1, 4 * threads))
             cur, nxt = nxt, cur
             gi += 1
             it += 1
@@ -288,9 +454,17 @@ def run_cars(start_path, potential_paths: Sequence[Path] | Sequence[Sequence[Pat
                     stage=label, iteration=it, counts=[int(v) for v in counts],
                     demand=[int(v) for v in demand],
                     deviation=int(np.abs(demand - counts).sum()), map=view))
-        out = cur.copy()
-        out[(out < lulc_min) | (out > n)] = lulc_nodata
-        path = write_raster(out_dir / simulated_name(label), out, start.grid, "uint8", lulc_nodata)
+        if large:
+            with RasterWriter(out_dir / simulated_name(label), grid, "uint8", lulc_nodata) as wr:
+                for r0, r1 in row_strips(grid.height, step):
+                    out = cur[r0:r1].copy()
+                    out[(out < lulc_min) | (out > n)] = lulc_nodata
+                    wr.write(r0, out)
+            path = wr.path
+        else:
+            out = cur.copy()
+            out[(out < lulc_min) | (out > n)] = lulc_nodata
+            path = write_raster(out_dir / simulated_name(label), out, grid, "uint8", lulc_nodata)
         full = tally.copy()
         for i in range(n):
             full[i, i] = max(0, int(start_counts[i]) - int(tally[i].sum() - tally[i, i]))

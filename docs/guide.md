@@ -55,6 +55,7 @@ Unknown keys are refused. Top level:
 | `allocation` | the patch allocation step (below) |
 | `validate` | optional scoring (below) |
 | `snapshots` | `every` (iterations between PNGs, default off), `gif` |
+| `memory` | memory budget for large rasters (below) |
 | `seed` | base seed (default 0) |
 | `runs` | number of replicates (default 1) |
 | `replicate_potential` | refit the potential in each run (default true) |
@@ -89,7 +90,8 @@ Other `method` names load a registered plugin; its options sit next to `method`.
 ### allocation
 
 - `method: cars`, `start` (starting map), `restrict` (0 frozen, 1 open, 2 zone; optional).
-- `neighborhood` (odd window size, 3 or more), `decay`, `expansion_coef`, `seed_fraction`, `threads`.
+- `neighborhood` (odd window size, 3 or more), `decay`, `expansion_coef`, `seed_fraction`, `threads`
+  (used only on the large-raster path, below).
 - `neighbor_weights`: one per class. `transition_matrix`: N by N of 0 and 1, row is from, column is to.
 - `zone`: `class_code` and `weight` for a planning zone (restriction value 2).
 - `direction_rule`: `first_iteration` (default) or `always`.
@@ -100,11 +102,39 @@ Other `method` names load a registered plugin; its options sit next to `method`.
 - `kappa_sampling`: `census` (every cell, default) or `sampled` (a random sample of cells), with `kappa_rate`.
 - `resolutions`: block sizes in cells for multi-resolution FoM and agreement.
 
+### memory
+
+Large rasters (a country at 30 m) do not fit in memory. Before a run, each stage estimates its peak
+memory from the raster headers. A stage that fits the budget runs as usual, and its outputs are
+unchanged. A stage that does not fit takes its large-raster path instead. The log and
+`provenance.json` (`memory_plan`) record what each stage chose and why.
+
+- `budget_gb`: default 80% of the available RAM. `lup run --memory-budget-gb` overrides it.
+- `scratch`: folder for the large CARS scratch files, default `<output>/scratch`, removed after
+  each run. `lup run --scratch` overrides it. Use a fast local SSD.
+- `mode`: `auto` (default), or `normal` / `large` to force every stage.
+
+Large-raster paths:
+
+| stage | large path | result |
+|---|---|---|
+| expansion, LEAS, evaluation | reads and writes row strips, never a full map | identical |
+| CARS | maps and potentials memory-mapped in `scratch`, tiles visited in random order | statistically equivalent |
+
+On the large CARS path `allocation.threads: 1` visits tiles on one thread. That is the closest to
+the in-memory behaviour, but slow for a whole country. More threads run tiles in parallel: each
+tile proposes changes, then they are accepted in random order until demand is met. The same seed
+and thread count give the same map. `potential.threads` is lowered when the LEAS training would
+not fit otherwise. LEAS training (the samples and the forests) is in memory on both paths; if it
+does not fit even on one thread, preflight stops and suggests a `sample_rate` that fits. Preflight
+also checks free scratch disk space. `per_transition`, `neighbourhood_drivers`, `rescale` and
+snapshots have no large-raster path yet; preflight says so if a run would need one.
+
 ## Commands
 
 | command | does |
 |---|---|
-| `lup run CONFIG` | run an experiment |
+| `lup run CONFIG [--memory-budget-gb GB] [--scratch DIR]` | run an experiment |
 | `lup benchmark CONFIG` | compare methods on a held-out later map; writes `REPORT.md` |
 | `lup tune CONFIG` | search settings on an earlier period; writes `best.yaml`, `TUNE.md` |
 | `lup convert IN... --out DIR` | convert rasters to unsigned bytes |

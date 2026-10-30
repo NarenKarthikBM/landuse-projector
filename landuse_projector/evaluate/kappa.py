@@ -50,6 +50,11 @@ def kappa_arrays(
 
     m = np.zeros((n, n), dtype=np.int64)
     np.add.at(m, (s - 1, t - 1), 1)
+    return kappa_from_matrix(m)
+
+
+def kappa_from_matrix(m: np.ndarray) -> KappaResult:
+    """Kappa and the other measures of a confusion matrix (rows = simulation)."""
     row = m.sum(axis=1).astype(np.float64)
     col = m.sum(axis=0).astype(np.float64)
     diag = np.diagonal(m).astype(np.float64)
