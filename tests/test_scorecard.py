@@ -45,9 +45,13 @@ def test_score_run_keys():
     for k in ("fom", "fom_a", "fom_b", "fom_c", "fom_d", "producers", "users", "kappa", "oa",
               "fom_r1", "fom_r3", "agree_r1", "agree_r3", "class1_patch_count",
               "class4_mean_patch_area", "class2_largest_patch_index", "class3_edge_density",
-              "transition_1_2", "transition_4_4"):
+              "transition_1_2", "transition_4_4", "fom_class1", "fom_class4",
+              "observed_change_pct", "simulated_change_pct"):
         assert k in m, k
-    assert "fom_r10" not in m and "transition_5_1" not in m
+    assert "fom_r10" not in m and "transition_5_1" not in m and "fom_class5" not in m
+    valid = initial != 255
+    assert m["observed_change_pct"] == pytest.approx(100 * np.mean((initial != truth)[valid]))
+    assert m["simulated_change_pct"] == pytest.approx(100 * np.mean((initial != sim)[valid]))
     assert m["agree_r3"] >= m["agree_r1"]
     assert m["transition_1_2"] == np.count_nonzero((initial == 1) & (sim == 2))
 

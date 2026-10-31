@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 from conftest import ListStream
 
-from landuse_projector.evaluate.fom import fom, fom_arrays
+from landuse_projector.evaluate.fom import change_counts, change_metrics, change_stats, fom, fom_arrays
 from landuse_projector.evaluate.kappa import kappa, kappa_arrays
 from landuse_projector.evaluate.landscape import landscape_metrics
 from landuse_projector.evaluate.transitions import transition_counts
@@ -78,6 +78,57 @@ def test_fom_from_files(make_tif):
     s = make_tif("s.tif", np.array([[2, 1], [2, 1]], dtype="uint8"))
     r = fom(i, t, s)
     assert (r.a, r.b, r.c, r.d) == (1, 1, 0, 1)
+
+
+def test_change_metrics_hand_example():
+    # cells: 1->2 both (hit 2), 1->2 obs / 1 sim, 1->3 obs / 2 sim, 1 obs / 3 sim, persist
+    i = np.array([1, 1, 1, 1, 1]); t = np.array([2, 2, 3, 1, 1]); s = np.array([2, 1, 2, 3, 1])
+    c = change_counts(i, t, s, 255, 3)
+    assert c.hits.tolist() == [0, 1, 0] and c.union.tolist() == [0, 3, 2]
+    assert (c.observed, c.simulated, c.valid) == (3, 3, 5)
+    m = change_metrics(c)
+    assert list(m) == ["fom_class1", "fom_class2", "fom_class3",
+                       "observed_change_pct", "simulated_change_pct"]
+    assert np.isnan(m["fom_class1"]) and m["fom_class2"] == pytest.approx(1 / 3)
+    assert m["fom_class3"] == 0.0
+    assert m["observed_change_pct"] == pytest.approx(60.0)
+    assert m["simulated_change_pct"] == pytest.approx(60.0)
+    assert int(c.hits.sum()) == fom_arrays(i, t, s, 255, 3).b
+
+
+def test_change_counts_filters_and_out_of_range_codes():
+    # nodata in truth, nodata in sim, initial 0, initial > n: not valid.
+    # truth 0 (not nodata): valid and changed, but gains no class.
+    i = np.array([1, 1, 0, 3, 1, 1]); t = np.array([255, 2, 2, 2, 0, 1])
+    s = np.array([2, 255, 2, 2, 1, 1])
+    c = change_counts(i, t, s, 255, 2)
+    assert c.valid == 2 and (c.observed, c.simulated) == (1, 0)
+    assert c.union.tolist() == [0, 0] and c.hits.tolist() == [0, 0]
+
+
+def test_change_metrics_empty_is_nan():
+    m = change_metrics(change_counts(np.array([255]), np.array([1]), np.array([1]), 255, 2))
+    assert all(np.isnan(v) for v in m.values())
+
+
+def test_change_counts_add():
+    i = np.array([1, 1]); t = np.array([2, 1]); s = np.array([2, 2])
+    whole = change_counts(i, t, s, 255, 2)
+    parts = (change_counts(i[:1], t[:1], s[:1], 255, 2)
+             + change_counts(i[1:], t[1:], s[1:], 255, 2))
+    assert whole.hits.tolist() == parts.hits.tolist()
+    assert whole.union.tolist() == parts.union.tolist()
+    assert (whole.observed, whole.simulated, whole.valid) == \
+        (parts.observed, parts.simulated, parts.valid)
+
+
+def test_change_stats_from_files(make_tif):
+    i = make_tif("i.tif", np.array([[1, 1], [1, 1]], dtype="uint8"), nodata=255)
+    t = make_tif("t.tif", np.array([[2, 2], [1, 1]], dtype="uint8"))
+    s = make_tif("s.tif", np.array([[2, 1], [2, 1]], dtype="uint8"))
+    m = change_stats(i, t, s)
+    assert m["fom_class2"] == pytest.approx(1 / 3)
+    assert m["observed_change_pct"] == m["simulated_change_pct"] == pytest.approx(50.0)
 
 
 def test_kappa_array_negative_values_never_index():

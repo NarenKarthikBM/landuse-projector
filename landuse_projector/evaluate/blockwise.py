@@ -17,7 +17,7 @@ import rasterio
 from numba import njit
 from scipy import ndimage
 
-from landuse_projector.evaluate.fom import FomResult
+from landuse_projector.evaluate.fom import ChangeCounts, FomResult, change_counts, change_metrics
 from landuse_projector.evaluate.kappa import KappaResult, kappa_from_matrix
 from landuse_projector.evaluate.multires import _block_ids, _counts
 from landuse_projector.io.raster import is_nodata, read_rows, row_strips, strip_rows
@@ -250,6 +250,7 @@ def score_run_files(initial_path, truth_path, sim_path, n: int, nodata: float | 
     res = list(dict.fromkeys(resolutions))
     multiple = math.lcm(*[r for r in res if r > 1]) if any(r > 1 for r in res) else 1
     a = b = c = d = 0
+    cc = ChangeCounts(np.zeros(n, np.int64), np.zeros(n, np.int64), 0, 0, 0)
     mfom = {r: _MultiresFom(r) for r in res if r > 1}
     magree = {r: _MultiresAgree(r) for r in res if r > 1}
     km = np.zeros((n, n), dtype=np.int64)
@@ -272,6 +273,7 @@ def score_run_files(initial_path, truth_path, sim_path, n: int, nodata: float | 
         b += int(np.count_nonzero((ft == fs) & (ft != fi)))
         c += int(np.count_nonzero((ft != fs) & (ft != fi) & (fs != fi)))
         d += int(np.count_nonzero((ft == fi) & (fs != fi)))
+        cc = cc + change_counts(i, t, s, nodata, n)
         for r in mfom:
             mfom[r].add(i, t, s, n, nodata)
             magree[r].add(s, t, n, nodata)
@@ -287,6 +289,7 @@ def score_run_files(initial_path, truth_path, sim_path, n: int, nodata: float | 
     f = _fom_result(a, b, c, d)
     m.update(fom=f.fom, fom_a=f.a, fom_b=f.b, fom_c=f.c, fom_d=f.d,
              producers=f.producers, users=f.users)
+    m.update(change_metrics(cc))
     for r in res:
         m[f"fom_r{r}"] = f.fom if r == 1 else mfom[r].result().fom
     k = kappa_from_matrix(km)

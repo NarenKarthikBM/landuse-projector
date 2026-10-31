@@ -39,7 +39,8 @@ potential before the neighbourhood step. In per-transition mode each pair is
 - `training.csv`: samples and fit error (rmse, out-of-bag rmse) per class.
 - `pair_fits.csv`: the same for each class pair in per-transition mode.
 - `transitions.csv`: cells moved from each class to each class, per stage.
-- `metrics.csv`: the scorecard values (Kappa, FoM and parts, multi-resolution).
+- `metrics.csv`: the scorecard values (Kappa, FoM and parts, per-class FoM, observed and
+  simulated change %, multi-resolution).
 - `confusion.csv`: confusion matrix, observed class by simulated class.
 
 ## Config reference

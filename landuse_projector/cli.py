@@ -15,7 +15,7 @@ from landuse_projector.allocate.cars import run_cars
 from landuse_projector.benchmark import BenchmarkConfig, run_benchmark
 from landuse_projector.benchmark_report import write_report
 from landuse_projector.config import CARSConfig, ExperimentConfig, LEASConfig
-from landuse_projector.evaluate.fom import fom
+from landuse_projector.evaluate.fom import change_stats, fom
 from landuse_projector.evaluate.kappa import kappa
 from landuse_projector.outputs import expand_potential_args
 from landuse_projector.pipeline import Experiment, RunOutcome
@@ -180,10 +180,15 @@ def validate_kappa(obs: Path, sim: Path, out: _OUT = None,
 def validate_fom(init: Path, obs: Path, sim: Path, out: _OUT = None) -> None:
     """Figure of merit of SIM; writes metrics.csv."""
     res = fom(init, obs, sim)
+    change = change_stats(init, obs, sim)
     typer.echo(f"FoM {res.fom:.6g}  Producer's {res.producers:.6g}  User's {res.users:.6g}")
+    classes = "  ".join(f"{k.removeprefix('fom_class')}: {v:.3g}" for k, v in change.items()
+                        if k.startswith("fom_class"))
+    typer.echo(f"Observed change {change['observed_change_pct']:.3g}%  "
+               f"Simulated change {change['simulated_change_pct']:.3g}%  Class FoM {classes}")
     typer.echo(str(outputs.write_metrics(_validation_dir(sim, out) / "metrics.csv", {
         "fom": res.fom, "fom_a": res.a, "fom_b": res.b, "fom_c": res.c, "fom_d": res.d,
-        "producers": res.producers, "users": res.users}, merge=True)))
+        "producers": res.producers, "users": res.users, **change}, merge=True)))
 
 
 @app.command()
