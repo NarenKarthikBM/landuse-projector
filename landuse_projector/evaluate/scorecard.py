@@ -4,6 +4,9 @@ Keys of :func:`score_run`:
 
 - ``fom``, ``fom_a`` .. ``fom_d``, ``producers``, ``users``: FoM at the map's own resolution
   (equal to :func:`fom_arrays`);
+- ``fom_class<k>``, ``observed_change_pct``, ``simulated_change_pct``: per-class FoM of the gains
+  into class ``k`` and the % of valid cells changed from the initial map (see
+  :func:`change_metrics`);
 - ``fom_r<f>`` and ``agree_r<f>`` for every resolution ``f`` (blocks of ``f x f`` cells);
   at ``f == 1`` they are ``fom`` and ``oa`` (the block functions run only for f > 1);
 - ``kappa``, ``oa``: census Kappa and overall accuracy of the simulation against the truth;
@@ -19,7 +22,7 @@ from collections.abc import Mapping, Sequence
 
 import numpy as np
 
-from landuse_projector.evaluate.fom import fom_arrays
+from landuse_projector.evaluate.fom import change_counts, change_metrics, fom_arrays
 from landuse_projector.evaluate.kappa import kappa_arrays
 from landuse_projector.evaluate.landscape import landscape_metrics
 from landuse_projector.evaluate.multires import multires_agreement, multires_fom
@@ -36,6 +39,7 @@ def score_run(initial, truth, sim, n: int, nodata: float | None, cell_area: floa
     f = fom_arrays(initial, truth, sim, nodata, n)     # resolution 1: no block arrays needed
     m.update(fom=f.fom, fom_a=f.a, fom_b=f.b, fom_c=f.c, fom_d=f.d,
              producers=f.producers, users=f.users)
+    m.update(change_metrics(change_counts(initial, truth, sim, nodata, n)))
     for r in dict.fromkeys(resolutions):
         m[f"fom_r{r}"] = f.fom if r == 1 else multires_fom(initial, truth, sim, n, r, nodata).fom
     k = kappa_arrays(sim, truth, nodata, n, sampling="census")
