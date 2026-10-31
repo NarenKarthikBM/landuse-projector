@@ -87,10 +87,12 @@ def test_pipeline_commands(data, potential, tmp_path):
     _ok(["validate", "kappa", data / "lulc_obs.tif", sim_file])
     assert (val / "metrics.csv").is_file() and (val / "confusion.csv").is_file()
     _ok(["validate", "kappa", data / "lulc_obs.tif", sim_file, "--sampling", "sampled", "--rate", 0.5])
-    _ok(["validate", "fom", data / "lulc_t1.tif", data / "lulc_obs.tif", sim_file])
+    res = _ok(["validate", "fom", data / "lulc_t1.tif", data / "lulc_obs.tif", sim_file])
+    assert "Observed change" in res.output and "Class FoM 1:" in res.output
     with open(val / "metrics.csv", newline="") as f:
         keys = [r["metric"] for r in csv.DictReader(f)]
     assert "kappa" in keys and "fom" in keys
+    assert {"fom_class1", "observed_change_pct", "simulated_change_pct"} <= set(keys)
     other = tmp_path / "X"
     _ok(["validate", "fom", data / "lulc_t1.tif", data / "lulc_obs.tif", sim_file, "--out", other])
     assert (other / "metrics.csv").is_file()
