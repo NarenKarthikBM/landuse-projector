@@ -71,7 +71,8 @@ Unknown keys are refused. Top level:
 `method: leas` fits one random forest per class.
 
 - `drivers`: folder of driver rasters.
-- `input`: `expansion` (default, the change between `t0` and `t1`) or `lulc` (the `t1` map).
+- `input`: `expansion` (default, the change between `t0` and `t1`, as PLUS does) or `lulc` (the
+  `t1` map). See "Choosing a potential" below.
 - `n_trees`, `sample_rate`, `mtry` (default: all drivers), `threads` (speed only), `high_precision`.
 - `future_drivers`: driver file name to replacement raster, for planned drivers.
 - `rescale`: `none`, `rank` or `quantile`, to put classes on one scale.
@@ -90,6 +91,22 @@ fitted by L-BFGS. No expansion map is made.
 - `hidden` (default 12), `sample_rate` (share of valid cells, default 0.02), `sampling`: `random`
   (default; class shares follow the map) or `uniform` (the same number of cells per class).
 - `decay` (weight decay, default 1e-6), `max_iter` (default 1000), `rescale` as for LEAS.
+
+#### Choosing a potential
+
+On Bhopal, a potential trained on a land-use map (`leas` with `input: lulc`, or `ann`) beat the
+default expansion-trained LEAS, with CARS as the allocator:
+
+- In the fair test on 2010 to 2020 (`lup benchmark`, 30 runs each), FoM rose from 0.021 to 0.116
+  (`input: lulc`) and 0.120 (`ann`). Both were "better" than the default.
+- On 11 rolling GLC windows (calibrate 5 years, simulate the next 5), mean FoM rose from 0.061 to
+  0.088. `input: lulc` was better in 10 windows and never worse. Kappa also rose, from 0.892 to
+  0.909, and the simulated change was no larger.
+- `ann` and `leas` with `input: lulc` scored the same. `ann` varied less between runs and has no
+  `n_trees` or `mtry` to set.
+
+`input: expansion` stays the default because it is what PLUS does. Check on your own data with
+`lup benchmark` before switching. For the inertia allocator, see the note under allocation.
 
 `method: precomputed` uses existing rasters: `bands` lists one potential raster per class, in order.
 
@@ -130,6 +147,10 @@ demand, or shrinks by that ratio for a class above demand. It works with any pot
   demand and only loses while above it.
 - `max_iterations`: per stage, default 1000. The stage stops when every class meets its demand.
 - Runs in memory only, on one thread; it has no large-raster path yet.
+
+On Bhopal the inertia allocator found the most hits but simulated 1.5 to 3.7 times the observed
+change, with a lower Kappa than CARS. With two demand stages it often stopped at `max_iterations`
+before meeting demand. Prefer CARS unless the swaps between classes are what you want to model.
 
 ### validate
 
