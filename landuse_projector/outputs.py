@@ -143,6 +143,22 @@ def write_training(path: Path, positives, negatives, rmse, oob_rmse, names: Clas
     return write_csv(path, ["class", "name", "positives", "negatives", "rmse", "oob_rmse"], rows)
 
 
+def write_ann_training(path: Path, res, names: ClassNames) -> Path:
+    """One row per class (training cells), then the network's fit on the training sample."""
+    rows = [[k, _name(names, k), int(v), "", "", "", ""] for k, v in enumerate(res.samples, 1)]
+    rows.append(["all", "", int(np.sum(res.samples)), res.accuracy, res.rmse, res.iterations,
+                 int(res.converged)])
+    return write_csv(path, ["class", "name", "samples", "accuracy", "rmse", "iterations",
+                            "converged"], rows)
+
+
+def write_inertia(path: Path, inertia: Sequence[Sequence[float]], names: ClassNames) -> Path:
+    """Each stage's final inertia per class."""
+    rows = [[s, k, _name(names, k), v] for s, row in enumerate(inertia, 1)
+            for k, v in enumerate(row, 1)]
+    return write_csv(path, ["stage", "class", "name", "inertia"], rows)
+
+
 _PAIR_COLUMNS = ["from_class", "to_class", "allowed", "positives", "negatives", "used", "fitted", "rmse"]
 
 

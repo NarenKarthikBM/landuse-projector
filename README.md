@@ -1,8 +1,9 @@
 # Land Use Projector
 
 A Python tool for projecting land-use change. It fits development potential from land-use maps and
-driver rasters (random forest, or gradient boosting), then allocates the demanded change with a
-patch-based cellular automaton. The method follows Liang et al. (2021); see Citing.
+driver rasters (random forest, gradient boosting, or a neural network), then allocates the demanded
+change with a cellular automaton: patch-based, or with self-adaptive inertia and roulette
+competition. The methods follow Liang et al. (2021) and Liu et al. (2017); see Citing.
 
 ## Install
 
@@ -53,6 +54,13 @@ methodology, cite:
 Liang, X., Guan, Q., Clarke, K. C., Liu, S., Wang, B., Yao, Y. (2021). Understanding the drivers of
 sustainable land expansion using a patch-generating land use simulation (PLUS) model: A case study in
 Wuhan, China. Computers, Environment and Urban Systems, 85, 101569.
+
+The neural-network potential (`potential.method: ann`) and the self-adaptive inertia allocator
+(`allocation.method: inertia`) follow the method of the FLUS model:
+
+Liu, X., Liang, X., Li, X., Xu, X., Ou, J., Chen, Y., Li, S., Wang, S., Pei, F. (2017). A future land
+use simulation model (FLUS) for simulating multiple land use scenarios by coupling human and natural
+effects. Landscape and Urban Planning, 168, 94-116.
 
 ## License
 

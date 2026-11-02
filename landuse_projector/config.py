@@ -35,12 +35,15 @@ from pydantic import (
 
 from landuse_projector import demand as demand_mod
 from landuse_projector.allocate.cars import CARSParams
+from landuse_projector.allocate.inertia import InertiaParams
+from landuse_projector.potential.ann import ANNParams
 from landuse_projector.potential.leas import LEASParams
 
 __all__ = [
-    "CalibrationConfig", "CARSConfig", "DemandFromMap", "DemandTable", "ExperimentConfig",
-    "GBMConfig", "LEASConfig", "PeriodConfig", "PluginPotentialConfig", "PrecomputedPotentialConfig",
-    "SnapshotConfig", "ValidateConfig", "ZoneConfig",
+    "ANNConfig", "CalibrationConfig", "CARSConfig", "DemandFromMap", "DemandTable",
+    "ExperimentConfig", "GBMConfig", "InertiaCAConfig", "LEASConfig", "PeriodConfig",
+    "PluginPotentialConfig", "PrecomputedPotentialConfig", "SnapshotConfig", "ValidateConfig",
+    "ZoneConfig",
 ]
 
 
@@ -160,6 +163,40 @@ class PrecomputedPotentialConfig(_Model):
                     "normalisation to the classes' mean distribution; 'none' = unchanged (default).")
 
 
+class ANNConfig(_Model):
+    """Probability of occurrence of every class from one neural network (see
+    ``landuse_projector.potential.ann``)."""
+
+    method: Literal["ann"] = Field(
+        description="Probability of occurrence from a neural network (one hidden layer, softmax "
+                    "output).")
+    drivers: ConfigPath = Field(description="Folder of driver rasters.")
+    train_map: Literal["start", "t0", "t1"] = Field(
+        "start",
+        description="Land-use map the network learns from: 'start' = allocation.start (default), "
+                    "'t0' / 't1' = calibration t0 / t1.")
+    hidden: int = Field(_default(ANNParams, "hidden"), ge=1, description="Hidden-layer units.")
+    sample_rate: float = Field(_default(ANNParams, "sample_rate"), gt=0.0, le=1.0,
+                               description="Share of the valid cells used for training.")
+    sampling: Literal["random", "uniform"] = Field(
+        _default(ANNParams, "sampling"),
+        description="'random' = cells at random (class shares follow the map); 'uniform' = the "
+                    "same number of cells from every class.")
+    decay: float = Field(_default(ANNParams, "decay"), ge=0.0,
+                         description="L2 weight decay of the network.")
+    max_iter: int = Field(_default(ANNParams, "max_iter"), ge=1,
+                          description="Most L-BFGS iterations.")
+    rescale: Literal["none", "rank", "quantile"] = Field(
+        "none",
+        description="Put every class's potential on one scale after prediction: 'rank' = "
+                    "share of cells with a lower or equal potential; 'quantile' = quantile "
+                    "normalisation to the classes' mean distribution; 'none' = unchanged (default).")
+
+    def to_params(self, seed: int) -> ANNParams:
+        return ANNParams(hidden=self.hidden, sample_rate=self.sample_rate, sampling=self.sampling,
+                         decay=self.decay, max_iter=self.max_iter, seed=seed)
+
+
 class PluginPotentialConfig(_Model):
     """A potential method from a registered plugin. In YAML the options sit next to ``method``."""
 
@@ -185,7 +222,7 @@ class PluginPotentialConfig(_Model):
         return {"method": self.method, **self.options}
 
 
-_BUILTIN_POTENTIALS = ("leas", "precomputed", "gbm")
+_BUILTIN_POTENTIALS = ("leas", "precomputed", "gbm", "ann")
 
 
 def _potential_tag(v: Any) -> str:
@@ -197,6 +234,7 @@ PotentialConfig = Annotated[
     Annotated[LEASConfig, Tag("leas")]
     | Annotated[PrecomputedPotentialConfig, Tag("precomputed")]
     | Annotated[GBMConfig, Tag("gbm")]
+    | Annotated[ANNConfig, Tag("ann")]
     | Annotated[PluginPotentialConfig, Tag("plugin")],
     Discriminator(_potential_tag),
 ]
@@ -288,17 +326,7 @@ class CARSConfig(_Model):
     @field_validator("transition_matrix")
     @classmethod
     def _check_matrix(cls, m: list[list[int]]) -> list[list[int]]:
-        n = len(m)
-        if n == 0:
-            raise ValueError("transition_matrix is empty")
-        for i, row in enumerate(m):
-            if len(row) != n:
-                raise ValueError(f"transition_matrix must be {n} x {n}; row {i + 1} has {len(row)} "
-                                 "entries")
-            bad = [v for v in row if v not in (0, 1)]
-            if bad:
-                raise ValueError(f"transition_matrix entries must be 0 or 1; row {i + 1} has {bad}")
-        return m
+        return _check_transition_matrix(m)
 
     @model_validator(mode="after")
     def _check_sizes(self) -> CARSConfig:
@@ -358,6 +386,93 @@ class CARSConfig(_Model):
         )
 
 
+def _check_transition_matrix(m: list[list[int]]) -> list[list[int]]:
+    n = len(m)
+    if n == 0:
+        raise ValueError("transition_matrix is empty")
+    for i, row in enumerate(m):
+        if len(row) != n:
+            raise ValueError(f"transition_matrix must be {n} x {n}; row {i + 1} has {len(row)} "
+                             "entries")
+        bad = [v for v in row if v not in (0, 1)]
+        if bad:
+            raise ValueError(f"transition_matrix entries must be 0 or 1; row {i + 1} has {bad}")
+    return m
+
+
+class InertiaCAConfig(_Model):
+    """Allocation by self-adaptive inertia and roulette competition (see
+    ``landuse_projector.allocate.inertia``)."""
+
+    method: Literal["inertia"] = Field(
+        description="Allocation by a cellular automaton with self-adaptive inertia and roulette "
+                    "competition.")
+    start: ConfigPath = Field(description="Land-use map the simulation starts from.")
+    restrict: ConfigPath | None = Field(
+        None, description="Restriction map (0 = frozen, any other value = convertible).")
+    neighborhood: int = Field(_default(InertiaParams, "neighborhood"),
+                              description="Window size N (odd, 3 or more); N x N - 1 neighbours.")
+    neighbor_weights: list[float] = Field(description="Neighbourhood weight w_k per class (0..1).")
+    transition_matrix: list[list[int]] = Field(
+        description="N x N of 0/1, row = from class, column = to class.")
+    conversion_cost: list[list[float]] | None = Field(
+        None,
+        description="N x N conversion cost sc in [0, 1] (row = from, column = to); the roulette "
+                    "weight is multiplied by 1 - sc. None = 0 everywhere.")
+    max_iterations: int = Field(_default(InertiaParams, "max_iterations"), ge=1,
+                                description="Most iterations per demand stage.")
+    guard: Literal["reached", "start", "direction"] = Field(
+        _default(InertiaParams, "guard"),
+        description="How demand is held. 'reached' (default): a class that meets its demand is "
+                    "frozen, otherwise cells compete freely. 'start': also, no class moves further "
+                    "from its demand than at the stage start. 'direction': a class gains only "
+                    "while below demand and loses only while above it.")
+    threads: int = Field(1, ge=1, description="Not used (the sweep runs on one thread); kept so "
+                                              "configs can switch allocation methods.")
+
+    @field_validator("neighborhood")
+    @classmethod
+    def _check_neighborhood(cls, n: int) -> int:
+        if n < 3 or n % 2 == 0:
+            raise ValueError(f"neighborhood must be an odd size of 3 or more, got {n}")
+        return n
+
+    @field_validator("transition_matrix")
+    @classmethod
+    def _check_matrix(cls, m: list[list[int]]) -> list[list[int]]:
+        return _check_transition_matrix(m)
+
+    @model_validator(mode="after")
+    def _check_sizes(self) -> InertiaCAConfig:
+        n = len(self.transition_matrix)
+        if len(self.neighbor_weights) != n:
+            raise ValueError(f"neighbor_weights has {len(self.neighbor_weights)} entries; "
+                             f"transition_matrix has {n} classes")
+        if self.conversion_cost is not None:
+            c = self.conversion_cost
+            if len(c) != n or any(len(r) != n for r in c):
+                raise ValueError(f"conversion_cost must be {n} x {n}")
+            if any(not 0.0 <= v <= 1.0 for r in c for v in r):
+                raise ValueError("conversion_cost entries must be in [0, 1]")
+        return self
+
+    def to_params(self, demand: list[list[int]], seed: int) -> InertiaParams:
+        return InertiaParams(
+            neighborhood=self.neighborhood,
+            neighborhood_weights=list(self.neighbor_weights),
+            transition_matrix=[list(r) for r in self.transition_matrix],
+            conversion_cost=None if self.conversion_cost is None
+            else [list(r) for r in self.conversion_cost],
+            demand=[list(r) for r in demand],
+            max_iterations=self.max_iterations,
+            guard=self.guard,
+            seed=seed,
+        )
+
+
+AllocationConfig = Annotated[CARSConfig | InertiaCAConfig, Field(discriminator="method")]
+
+
 # ---------------------------------------------------------------- experiment
 
 class PeriodConfig(_Model):
@@ -414,7 +529,7 @@ class ExperimentConfig(_Model):
     calibration: CalibrationConfig
     potential: PotentialConfig
     demand: DemandConfig
-    allocation: CARSConfig
+    allocation: AllocationConfig
     # Named validate_ in Python because BaseModel.validate exists; the YAML key is "validate".
     validate_: ValidateConfig = Field(default_factory=ValidateConfig, alias="validate")
     snapshots: SnapshotConfig = Field(default_factory=SnapshotConfig)
