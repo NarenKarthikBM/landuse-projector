@@ -137,7 +137,7 @@ def _run_optuna(cfg: TuneConfig, evaluate: Callable[..., TrialResult]) -> TuneRe
         raise ValueError("search: optuna needs the optional package; run "
                          "pip install landuse-projector[tune]") from e
     base = ExperimentConfig.from_yaml(cfg.experiment)
-    space = cfg.space_params(len(base.classes))
+    space = cfg.space_params(len(base.classes), base)
     period = cfg.tune_period()
     output = Path(cfg.output)
     path = output / TRIALS_CSV
@@ -181,7 +181,7 @@ def run_tune(cfg: TuneConfig,
     if cfg.search == "optuna":
         return _run_optuna(cfg, evaluate)
     base = ExperimentConfig.from_yaml(cfg.experiment)
-    space = cfg.space_params(len(base.classes))
+    space = cfg.space_params(len(base.classes), base)
     period = cfg.tune_period()
     output = Path(cfg.output)
     output.mkdir(parents=True, exist_ok=True)

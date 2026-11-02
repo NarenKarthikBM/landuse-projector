@@ -150,7 +150,12 @@ def _cells(grid) -> int:
 
 def plan_memory(cfg: ExperimentConfig, budget: int | None = None) -> MemoryPlan:
     """The per-stage plan for ``cfg`` from raster headers (see the module docstring)."""
-    from landuse_projector.config import LEASConfig, PrecomputedPotentialConfig
+    from landuse_projector.config import (
+        ANNConfig,
+        InertiaCAConfig,
+        LEASConfig,
+        PrecomputedPotentialConfig,
+    )
     from landuse_projector.potential.drivers import list_drivers
 
     mem = cfg.memory
@@ -178,7 +183,7 @@ def plan_memory(cfg: ExperimentConfig, budget: int | None = None) -> MemoryPlan:
 
     pot = cfg.potential
     lulc_mode = isinstance(pot, LEASConfig) and pot.input == "lulc"
-    if not lulc_mode and not isinstance(pot, PrecomputedPotentialConfig):
+    if not lulc_mode and not isinstance(pot, (PrecomputedPotentialConfig, ANNConfig)):
         maps = 2 if cfg.calibration.periods is None else 2 * len(cfg.calibration.periods)
         choose("expansion", cells * (maps * 2 + 6), strip * 12)
 
@@ -232,6 +237,29 @@ def plan_memory(cfg: ExperimentConfig, budget: int | None = None) -> MemoryPlan:
         if sp.path == "large" and unsupported:
             plan.problems.append(f"memory: LEAS needs the large-raster path, which does not support "
                                  f"{', '.join(unsupported)} yet")
+
+    if isinstance(pot, ANNConfig):
+        try:
+            nj = len(list_drivers(pot.drivers))
+        except Exception:
+            nj = 0
+        # The float64 driver stack, the maps, one feature block, the sample and the bands.
+        normal = cells * (8 * nj + 8 * n + 16) + pot.sample_rate * cells * 8 * (nj + 2 * n)
+        plan.stages["ann"] = StagePlan("ann", "normal", int(normal), int(normal))
+        if mem.mode == "auto" and normal > budget:
+            plan.problems.append(f"memory: the ann potential needs ~{_gb(normal)} but the budget is "
+                                 f"{_gb(budget)}, and it has no large-raster path yet")
+
+    if isinstance(cfg.allocation, InertiaCAConfig):
+        # Float64 probabilities, start/working maps and the restriction map.
+        normal = cells * (8 * n + 4)
+        plan.stages["inertia"] = StagePlan("inertia", "normal", int(normal), int(normal))
+        if mem.mode == "auto" and normal > budget:
+            plan.problems.append(f"memory: the inertia allocator needs ~{_gb(normal)} but the "
+                                 f"budget is {_gb(budget)}, and it has no large-raster path yet")
+        if cfg.validate_.observed is not None:
+            choose("evaluate", cells * 64, strip * 64)
+        return plan
 
     pair = isinstance(pot, LEASConfig) and pot.per_transition
     rows = n if pair else 1

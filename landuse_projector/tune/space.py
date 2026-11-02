@@ -35,17 +35,25 @@ class Param:
         return self.path if self.index is None else f"{self.path}[{self.index}]"
 
 
-def default_space(n_classes: int, tune_potential: bool) -> list[Param]:
-    """The default search space; LEAS parameters only when ``tune_potential``."""
-    space = [
-        Param("allocation.decay", "float", 0.1, 1.0),
-        Param("allocation.expansion_coef", "float", 0.01, 1.0, log=True),
-        Param("allocation.seed_fraction", "float", 1e-5, 1e-3, log=True),
-        Param("allocation.neighborhood", "choice", choices=(3, 5, 7)),
-    ]
+def default_space(n_classes: int, tune_potential: bool, allocation: str = "cars",
+                  potential: str = "leas") -> list[Param]:
+    """The default search space for the allocation method; potential parameters (LEAS/GBM or ANN)
+    only when ``tune_potential``."""
+    if allocation == "inertia":
+        space = [Param("allocation.neighborhood", "choice", choices=(3, 5, 7))]
+    else:
+        space = [
+            Param("allocation.decay", "float", 0.1, 1.0),
+            Param("allocation.expansion_coef", "float", 0.01, 1.0, log=True),
+            Param("allocation.seed_fraction", "float", 1e-5, 1e-3, log=True),
+            Param("allocation.neighborhood", "choice", choices=(3, 5, 7)),
+        ]
     space += [Param("allocation.neighbor_weights", "float", 0.0, 1.0, index=k)
               for k in range(n_classes)]
-    if tune_potential:
+    if tune_potential and potential == "ann":
+        space += [Param("potential.hidden", "int", 4, 32),
+                  Param("potential.sample_rate", "float", 0.005, 0.05, log=True)]
+    elif tune_potential:
         space += [Param("potential.n_trees", "int", 10, 100),
                   Param("potential.sample_rate", "float", 0.005, 0.05, log=True)]
     return space

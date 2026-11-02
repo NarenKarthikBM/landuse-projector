@@ -82,8 +82,9 @@ class TuneConfig(BaseModel):
     churn_weight: float = Field(0.01, ge=0, description="Weight of the churn "
                                 "penalty: simulated change beyond the net change the demand needs, "
                                 "as a multiple of that need (5 = six times the needed change).")
-    tune_potential: bool = Field(False, description="Also tune LEAS n_trees and "
-                                                    "sample_rate (default space only).")
+    tune_potential: bool = Field(False, description="Also tune the potential (LEAS/GBM n_trees "
+                                                    "or ANN hidden, and sample_rate; default "
+                                                    "space only).")
     space: list[ParamSpec] | None = Field(None, description="Search space; None = "
                                                             "the default space.")
     search: Literal["random", "optuna"] = Field("random", description="Search "
@@ -95,9 +96,14 @@ class TuneConfig(BaseModel):
     def tune_period(self) -> TunePeriod:
         return TunePeriod(Path(self.period.t0), Path(self.period.t1), Path(self.period.target))
 
-    def space_params(self, n_classes: int) -> list[Param]:
+    def space_params(self, n_classes: int, base: ExperimentConfig | None = None) -> list[Param]:
+        """The search space; the default one follows ``base``'s allocation and potential methods
+        (CARS and LEAS when ``base`` is None)."""
         if self.space is None:
-            return default_space(n_classes, self.tune_potential)
+            if base is None:
+                return default_space(n_classes, self.tune_potential)
+            return default_space(n_classes, self.tune_potential, base.allocation.method,
+                                 base.potential.method)
         return [s.to_param() for s in self.space]
 
     @classmethod
@@ -133,7 +139,7 @@ class TuneConfig(BaseModel):
             check_holdout(trial, holdout)
         except ValueError as e:
             problems.append(str(e))
-        for p in self.space_params(len(base.classes)):
+        for p in self.space_params(len(base.classes), base):
             try:
                 base.with_changes(to_overrides({p.key: _midpoint(p)}, base))
             except (ValueError, IndexError, AttributeError, TypeError, KeyError) as e:

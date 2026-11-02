@@ -62,6 +62,7 @@ import rasterio
 from landuse_projector import __version__, outputs, registry
 from landuse_projector import demand as demand_mod
 from landuse_projector.config import (
+    ANNConfig,
     DemandFromMap,
     ExperimentConfig,
     LEASConfig,
@@ -280,6 +281,21 @@ def preflight_problems(cfg: ExperimentConfig) -> list[str]:
         for name, f in pot.future_drivers.items():
             on_grid(f"future driver {name}", f, train_grid, f"the LEAS training map {train}",
                     dtype=False)
+    elif isinstance(pot, ANNConfig):
+        train = {"start": start, "t0": cfg.calibration.t0, "t1": cfg.calibration.t1}[pot.train_map]
+        try:
+            drivers = list_drivers(pot.drivers)
+        except Exception as e:
+            problems.append(f"potential.drivers {pot.drivers}: {type(e).__name__}: {e}")
+            drivers = []
+        train_grid = start_grid if pot.train_map == "start" else None
+        if train_grid is None and pot.train_map != "start":
+            try:
+                train_grid = _meta(train)[0]
+            except Exception:
+                train_grid = None          # already reported above
+        for d in drivers:
+            on_grid("driver", d, train_grid, f"the ANN training map {train}", dtype=False)
     elif isinstance(pot, PrecomputedPotentialConfig):
         for k, b in enumerate(pot.bands, 1):
             if not Path(b).is_file():
@@ -555,7 +571,7 @@ class Experiment:
         expansion_map: Path | None = None
         expansion_maps: list[tuple[Path, float]] | None = None
         lulc_mode = isinstance(pot, LEASConfig) and pot.input == "lulc"
-        if not lulc_mode and not isinstance(pot, PrecomputedPotentialConfig):
+        if not lulc_mode and not isinstance(pot, (PrecomputedPotentialConfig, ANNConfig)):
             _scope.set("shared")
 
             def expansion(t0: Path, t1: Path, name: str) -> Path:

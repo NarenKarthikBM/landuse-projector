@@ -25,7 +25,8 @@ Every run is seeded: the same inputs and `seed` give identical outputs, for any 
     drivers/            neighbourhood drivers
   run_001/
     maps/               potential_<k>.tif, simulated_<stage>.tif
-    model/              driver_importance.csv, training.csv (or pair_fits.csv), transitions.csv
+    model/              driver_importance.csv, training.csv (or pair_fits.csv), transitions.csv;
+                        ann_training.csv (ann), inertia.csv (inertia)
     validation/         metrics.csv, confusion.csv (only with validate.observed)
     snapshots/          PNGs and a GIF (only with snapshots.every)
 ```
@@ -38,7 +39,10 @@ potential before the neighbourhood step. In per-transition mode each pair is
 - `driver_importance.csv`: how much each driver contributed to each class's model.
 - `training.csv`: samples and fit error (rmse, out-of-bag rmse) per class.
 - `pair_fits.csv`: the same for each class pair in per-transition mode.
+- `ann_training.csv`: training cells per class, then the network's accuracy, RMSE and iterations
+  on its training sample (`potential.method: ann`).
 - `transitions.csv`: cells moved from each class to each class, per stage.
+- `inertia.csv`: each stage's final inertia per class (`allocation.method: inertia`).
 - `metrics.csv`: the scorecard values (Kappa, FoM and parts, per-class FoM, observed and
   simulated change %, multi-resolution).
 - `confusion.csv`: confusion matrix, observed class by simulated class.
@@ -53,7 +57,7 @@ Unknown keys are refused. Top level:
 | `calibration` | `t0`, `t1`: the maps the change is learned from; optional `periods` (list of `t0`, `t1`, `weight`) pools several periods |
 | `potential` | how development potential is made (below) |
 | `demand` | how much of each class to allocate (below) |
-| `allocation` | the patch allocation step (below) |
+| `allocation` | the allocation step (below) |
 | `validate` | optional scoring (below) |
 | `snapshots` | `every` (iterations between PNGs, default off), `gif` |
 | `memory` | memory budget for large rasters (below) |
@@ -76,6 +80,17 @@ Unknown keys are refused. Top level:
 
 `method: gbm` uses gradient boosting instead (`learning_rate`, `max_leaf_nodes`, same other options).
 
+`method: ann` fits one neural network for all classes and writes each class's probability of
+occurrence (float64 in 0 to 1; a cell's probabilities sum to 1). The drivers are scaled to 0 to 1
+by their min and max, the network has one hidden layer of tanh units and a softmax output, and it is
+fitted by L-BFGS. No expansion map is made.
+
+- `drivers`: folder of driver rasters (on the grid of the training map).
+- `train_map`: the land-use map it learns from: `start` (default, `allocation.start`), `t0` or `t1`.
+- `hidden` (default 12), `sample_rate` (share of valid cells, default 0.02), `sampling`: `random`
+  (default; class shares follow the map) or `uniform` (the same number of cells per class).
+- `decay` (weight decay, default 1e-6), `max_iter` (default 1000), `rescale` as for LEAS.
+
 `method: precomputed` uses existing rasters: `bands` lists one potential raster per class, in order.
 
 Other `method` names load a registered plugin; its options sit next to `method`.
@@ -96,6 +111,25 @@ Other `method` names load a registered plugin; its options sit next to `method`.
 - `neighbor_weights`: one per class. `transition_matrix`: N by N of 0 and 1, row is from, column is to.
 - `zone`: `class_code` and `weight` for a planning zone (restriction value 2).
 - `direction_rule`: `first_iteration` (default) or `always`.
+
+`method: inertia` is a cellular automaton with self-adaptive inertia and roulette competition. In
+each iteration every convertible cell spins a roulette over all classes; class k's share is
+`P_k x Omega_k x inertia x (1 - cost)`, where `P_k` is the potential band, `Omega_k` the share of
+class k among the N x N - 1 neighbours times `neighbor_weights[k]`, and the inertia applies to the
+cell's current class only. Each class's inertia starts at 1. After an iteration in which a class
+moved further from its demand, the inertia grows by the ratio of the last two gaps for a class below
+demand, or shrinks by that ratio for a class above demand. It works with any potential (`ann`,
+`leas`, `gbm`, `precomputed`), but not `per_transition`.
+
+- `start`, `restrict` (0 frozen, any other value open; optional).
+- `neighborhood` (odd, 3 or more), `neighbor_weights`, `transition_matrix` as for CARS.
+- `conversion_cost`: optional N by N of costs in 0 to 1 (row from, column to); 1 blocks a change.
+- `guard`: how demand is held. `reached` (default): a class that meets its demand is frozen, and
+  otherwise cells compete freely, so classes can also move away from demand. `start`: also, no class
+  goes further from its demand than at the stage start. `direction`: a class only gains while below
+  demand and only loses while above it.
+- `max_iterations`: per stage, default 1000. The stage stops when every class meets its demand.
+- Runs in memory only, on one thread; it has no large-raster path yet.
 
 ### validate
 

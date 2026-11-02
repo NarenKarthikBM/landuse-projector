@@ -8,7 +8,8 @@ the potential of moving from class i+1 to class j+1. An allocation method is
 it returns the simulated map and may record ``"iterations"`` and ``"stop_reason"`` in ``ctx.stats``.
 Methods write rasters under ``ctx.maps_dir`` and model tables under ``ctx.model_dir``.
 
-Built-ins: potentials ``leas`` and ``precomputed``, allocator ``cars``. Plugins come from the
+Built-ins: potentials ``leas``, ``gbm``, ``ann`` and ``precomputed``; allocators ``cars`` and
+``inertia``. Plugins come from the
 entry-point groups ``landuse_projector.potential`` and ``landuse_projector.allocator`` (each entry
 point loads to the method function; its name is the method name). Registering a name that exists
 replaces it (last wins) and logs a warning.
@@ -23,8 +24,16 @@ from typing import TYPE_CHECKING
 
 from landuse_projector import outputs
 from landuse_projector.allocate.cars import run_cars
-from landuse_projector.config import LEASConfig, PrecomputedPotentialConfig
+from landuse_projector.allocate.inertia import run_inertia_ca
+from landuse_projector.config import (
+    ANNConfig,
+    CARSConfig,
+    InertiaCAConfig,
+    LEASConfig,
+    PrecomputedPotentialConfig,
+)
 from landuse_projector.memory import recheck_cars
+from landuse_projector.potential.ann import run_ann
 from landuse_projector.potential.drivers import list_drivers
 from landuse_projector.potential.leas import run_leas
 from landuse_projector.potential.neighbourhood import prepare_neighbourhood_drivers
@@ -104,12 +113,23 @@ def precomputed_potential(cfg: ExperimentConfig, ctx: RunContext) -> list[Path]:
     return list(pot.bands)
 
 
-def cars_allocator(cfg: ExperimentConfig, ctx: RunContext, bands: list[Path] | list[list[Path]],
-                   demand: list[list[int]]) -> Path:
-    """CARS from ``allocation.start``; writes ``maps/simulated_<stage>.tif`` and
-    ``model/transitions.csv`` (every stage's tally)."""
-    alloc = cfg.allocation
-    params = alloc.to_params(demand=demand, seed=ctx.seed_allocation)
+def ann_potential(cfg: ExperimentConfig, ctx: RunContext) -> list[Path]:
+    """Neural-network probability of occurrence, trained on ``potential.train_map``; writes the
+    ``potential_<k>_<class>`` bands and ``model/ann_training.csv``."""
+    pot = cfg.potential
+    if not isinstance(pot, ANNConfig):
+        raise TypeError(f"potential method 'ann' needs an ANN config, got {type(pot).__name__}")
+    train = {"start": cfg.allocation.start, "t0": cfg.calibration.t0,
+             "t1": cfg.calibration.t1}[pot.train_map]
+    res = run_ann(train, pot.drivers, ctx.maps_dir, pot.to_params(ctx.seed_potential),
+                  len(cfg.classes), class_names=cfg.classes)
+    ctx.model_dir.mkdir(parents=True, exist_ok=True)
+    outputs.write_ann_training(ctx.model_dir / "ann_training.csv", res, cfg.classes)
+    return list(res.band_paths)
+
+
+def _iteration_callbacks(cfg: ExperimentConfig, ctx: RunContext):
+    """(on_iteration or None, snapshot writer or None) from ``ctx`` and ``cfg.snapshots``."""
     snap = cfg.snapshots
     writer = None
     callbacks = [ctx.on_iteration] if ctx.on_iteration is not None else []
@@ -122,6 +142,48 @@ def cars_allocator(cfg: ExperimentConfig, ctx: RunContext, bands: list[Path] | l
         for cb in callbacks:
             cb(state)
 
+    return (on_iteration if callbacks else None), writer
+
+
+def _record_stages(cfg: ExperimentConfig, ctx: RunContext, stages) -> None:
+    outputs.write_transitions(ctx.model_dir / "transitions.csv", [s.tally for s in stages],
+                              cfg.classes)
+    ctx.stats["iterations"] = sum(s.iterations for s in stages)
+    # A staged run met demand only if every stage did: report the first stage that did not.
+    ctx.stats["stop_reason"] = next((s.stop_reason for s in stages
+                                     if s.stop_reason != "deviation_zero"),
+                                    stages[-1].stop_reason)
+
+
+def inertia_allocator(cfg: ExperimentConfig, ctx: RunContext, bands: list[Path],
+                      demand: list[list[int]]) -> Path:
+    """Self-adaptive inertia and roulette competition from ``allocation.start``; writes
+    ``maps/simulated_<stage>.tif``, ``model/transitions.csv`` and ``model/inertia.csv``."""
+    alloc = cfg.allocation
+    if not isinstance(alloc, InertiaCAConfig):
+        raise TypeError(f"allocation method 'inertia' needs an inertia config, got "
+                        f"{type(alloc).__name__}")
+    on_iteration, writer = _iteration_callbacks(cfg, ctx)
+    res = run_inertia_ca(alloc.start, bands, ctx.maps_dir,
+                         alloc.to_params(demand=demand, seed=ctx.seed_allocation),
+                         constraint_path=alloc.restrict, on_iteration=on_iteration)
+    if writer is not None:
+        writer.finish()
+    ctx.model_dir.mkdir(parents=True, exist_ok=True)
+    _record_stages(cfg, ctx, res.stages)
+    outputs.write_inertia(ctx.model_dir / "inertia.csv", res.inertia, cfg.classes)
+    return res.stages[-1].path
+
+
+def cars_allocator(cfg: ExperimentConfig, ctx: RunContext, bands: list[Path] | list[list[Path]],
+                   demand: list[list[int]]) -> Path:
+    """CARS from ``allocation.start``; writes ``maps/simulated_<stage>.tif`` and
+    ``model/transitions.csv`` (every stage's tally)."""
+    alloc = cfg.allocation
+    if not isinstance(alloc, CARSConfig):
+        raise TypeError(f"allocation method 'cars' needs a CARS config, got {type(alloc).__name__}")
+    params = alloc.to_params(demand=demand, seed=ctx.seed_allocation)
+    on_iteration, writer = _iteration_callbacks(cfg, ctx)
     large = ctx.large("cars")
     if ctx.memory is not None and not large:
         large = recheck_cars(ctx.memory, cfg, bands)
@@ -129,7 +191,7 @@ def cars_allocator(cfg: ExperimentConfig, ctx: RunContext, bands: list[Path] | l
     if large and ctx.memory is not None and ctx.memory.scratch is not None:
         scratch = ctx.memory.scratch / f"cars_{ctx.run_dir.name}"
     res = run_cars(alloc.start, bands, ctx.maps_dir, params,
-                   constraint_path=alloc.restrict, on_iteration=on_iteration if callbacks else None,
+                   constraint_path=alloc.restrict, on_iteration=on_iteration,
                    large=large, scratch=scratch)
     if scratch is not None:
         try:
@@ -138,13 +200,7 @@ def cars_allocator(cfg: ExperimentConfig, ctx: RunContext, bands: list[Path] | l
             pass
     if writer is not None:
         writer.finish()
-    outputs.write_transitions(ctx.model_dir / "transitions.csv", [s.tally for s in res.stages],
-                              cfg.classes)
-    ctx.stats["iterations"] = sum(s.iterations for s in res.stages)
-    # A staged run met demand only if every stage did: report the first stage that did not.
-    ctx.stats["stop_reason"] = next((s.stop_reason for s in res.stages
-                                     if s.stop_reason != "deviation_zero"),
-                                    res.stages[-1].stop_reason)
+    _record_stages(cfg, ctx, res.stages)
     return res.stages[-1].path
 
 
@@ -176,8 +232,8 @@ def _ensure_loaded() -> None:
         return
     _loaded = True
     _POTENTIALS.update(leas=leas_potential, precomputed=precomputed_potential,
-                       gbm=leas_potential)
-    _ALLOCATORS.update(cars=cars_allocator)
+                       gbm=leas_potential, ann=ann_potential)
+    _ALLOCATORS.update(cars=cars_allocator, inertia=inertia_allocator)
     _load_group(POTENTIAL_GROUP, _POTENTIALS, "potential")
     _load_group(ALLOCATOR_GROUP, _ALLOCATORS, "allocator")
 
