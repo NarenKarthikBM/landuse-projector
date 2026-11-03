@@ -312,6 +312,13 @@ class CARSConfig(_Model):
                     "iteration only, after which a class below its target can still lose cells "
                     "to one above it. 'always' applies the rule in every iteration of every "
                     "stage.")
+    met_class_rule: Literal["freeze", "trade"] = Field(
+        "freeze",
+        description="What a class that has reached its target may do. 'freeze' (default): it "
+                    "neither gains nor loses cells. 'trade': it may still give a cell, but a "
+                    "class at or below its target gives only to a class below its own target, "
+                    "and is then refilled. 'trade' stops the stall where the only class with "
+                    "cells to spare never borders the class that still needs them.")
 
     @field_validator("neighborhood")
     @classmethod
@@ -372,6 +379,8 @@ class CARSConfig(_Model):
             kw = {"dev_type": self.zone.class_code, "dev_weight": self.zone.weight}
         if self.direction_rule == "always":
             kw["iterations_of_freedom"] = 2**31 - 1
+        if self.met_class_rule == "trade":
+            kw["trade"] = True
         return CARSParams(
             neighborhood=self.neighborhood,
             patch_decay=self.decay,

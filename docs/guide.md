@@ -128,6 +128,13 @@ Other `method` names load a registered plugin; its options sit next to `method`.
 - `neighbor_weights`: one per class. `transition_matrix`: N by N of 0 and 1, row is from, column is to.
 - `zone`: `class_code` and `weight` for a planning zone (restriction value 2).
 - `direction_rule`: `first_iteration` (default) or `always`.
+- `met_class_rule`: `freeze` (default) or `trade`. Under `freeze`, a class that reaches its target
+  neither gains nor loses cells. Under `trade`, it may still give a cell and is then refilled; a
+  class at or below its target gives only to a class below its own target, so cells never leak to
+  a class that already has enough. Use `trade` when a run stalls with `deviation_unchanged`
+  because the class that still has cells to spare never borders the class that needs them. Leave
+  `direction_rule` at `first_iteration` with it: `always` stops a class that is not shrinking from
+  giving any cell, which cancels `trade`.
 
 `method: inertia` is a cellular automaton with self-adaptive inertia and roulette competition. In
 each iteration every convertible cell spins a roulette over all classes; class k's share is

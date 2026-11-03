@@ -26,6 +26,7 @@ class KernelConfig(NamedTuple):
     normal_sd: float
     ring8: bool            # peak test on the 3x3 ring
     rng_seed: int
+    trade: bool = False    # a class at its target may give a cell to a class below its own
 
 
 # SplitMix64 generator, state in a uint64 array of length 1.
@@ -118,6 +119,21 @@ def peak_flag(P, r, c, n, ring8):
 
 
 @njit(cache=True)
+def count_blocked(counts, demand, a, ch, trade):
+    """True when the class counts forbid a -> ch: ch has reached its target, or a has.
+
+    With ``trade``, a class at or below its target may still give a cell, but only to a class
+    below its own target: it can pass cells on and be refilled, but cannot leak to a class that
+    already has enough. A class above its target gives as usual.
+    """
+    if counts[ch - 1] == demand[ch - 1]:
+        return True
+    if trade:
+        return counts[a - 1] <= demand[a - 1] and counts[ch - 1] > demand[ch - 1]
+    return counts[a - 1] == demand[a - 1]
+
+
+@njit(cache=True)
 def roulette(op, u):
     """1 + chosen index, or 0 to keep."""
     s = 0.0
@@ -182,7 +198,7 @@ def cars_iteration(cur, nxt, P, prob_nodata, policy, counts, demand, gap0, D, w,
             continue
         if ch < cfg.lulc_min or ch > cfg.lulc_max:
             continue
-        if counts[ch - 1] == demand[ch - 1] or counts[a - 1] == demand[a - 1]:
+        if count_blocked(counts, demand, a, ch, cfg.trade):
             continue
         if not (zone_cell and ch == z):
             pc = P[ch - 1, r, c]
