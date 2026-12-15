@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "landuse-projector"
-version = "0.3.0"
+version = "0.3.1"
 readme = "README.md"
 license = "BSD-3-Clause"
 description = "Land-use change projection with patch-generating cellular automata"

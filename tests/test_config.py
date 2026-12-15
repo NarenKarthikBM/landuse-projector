@@ -395,3 +395,14 @@ def test_cars_direction_rule(tmp_path):
     assert always.to_params([[1, 1]], 0).iterations_of_freedom >= 10**9
     with pytest.raises(ValueError):
         CARSConfig.model_validate({**base, "direction_rule": "sometimes"})
+
+
+def test_cars_met_class_rule(tmp_path):
+    from landuse_projector.config import CARSConfig
+    base = {"method": "cars", "start": "s.tif", "neighbor_weights": [1, 1],
+            "transition_matrix": [[1, 1], [1, 1]]}
+    assert CARSConfig.model_validate(base).to_params([[1, 1]], 0).trade is False
+    trade = CARSConfig.model_validate({**base, "met_class_rule": "trade"})
+    assert trade.to_params([[1, 1]], 0).trade is True
+    with pytest.raises(ValueError):
+        CARSConfig.model_validate({**base, "met_class_rule": "swap"})

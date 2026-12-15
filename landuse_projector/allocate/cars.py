@@ -48,6 +48,7 @@ class CARSParams:
     seed: int = 0
     threshold_initial: float = 0.95
     iterations_of_freedom: int = 1
+    trade: bool = False
     max_iterations: int = 10000
     uniform15: bool = True
     normal_sd: float = 0.001
@@ -431,7 +432,7 @@ def _run(start_path, potential_paths, out_dir, params: CARSParams, constraint_pa
                 lulc_max=n, lulc_nodata=lulc_nodata, has_policy=constraint_path is not None,
                 policy_nodata=policy_nodata, uniform15=bool(p.uniform15),
                 normal_sd=float(p.normal_sd), ring8=p.peak_test == "ring8",
-                rng_seed=_seed_for(p.seed, gi))
+                rng_seed=_seed_for(p.seed, gi), trade=bool(p.trade))
             if not large:
                 cars_iteration(cur, nxt, P, prob_nodata, policy, counts, demand, gap0, D, w, TM,
                                seeds_used, tally, cfg)

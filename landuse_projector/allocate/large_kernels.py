@@ -17,7 +17,7 @@ import math
 import numpy as np
 from numba import njit, prange
 
-from landuse_projector.allocate.kernels import _next, _normal, _permutation, _uniform, roulette
+from landuse_projector.allocate.kernels import _next, _normal, _permutation, _uniform, count_blocked, roulette
 
 _GOLDEN = np.uint64(0x9E3779B97F4A7C15)
 
@@ -119,7 +119,7 @@ def _cell(cur, nxt, P, pair, byte, prob_nodata, policy, counts, demand, gap0, D,
         return 0
     if ch < lmin or ch > lmax:
         return 0
-    if check_counts and (counts[ch - 1] == demand[ch - 1] or counts[a - 1] == demand[a - 1]):
+    if check_counts and count_blocked(counts, demand, a, ch, cfg.trade):
         return 0
     if not (zone_cell and ch == z):
         pc = pval(P, cur, pair, byte, lmin, lmax, ch - 1, r, c)
@@ -207,7 +207,7 @@ def _propose_batch(cur, nxt, P, pair, byte, prob_nodata, policy, counts, demand,
 
 
 @njit(cache=True)
-def _accept(cur, nxt, counts, demand, tally, cand_cell, cand_to, cand_n, state):
+def _accept(cur, nxt, counts, demand, tally, cand_cell, cand_to, cand_n, state, trade):
     h, w_ = cur.shape
     total = 0
     for i in range(cand_n.size):
@@ -228,7 +228,7 @@ def _accept(cur, nxt, counts, demand, tally, cand_cell, cand_to, cand_n, state):
         c = cell % w_
         ch = to[q]
         a = np.int64(cur[r, c])
-        if counts[ch - 1] == demand[ch - 1] or counts[a - 1] == demand[a - 1]:
+        if count_blocked(counts, demand, a, ch, trade):
             continue
         nxt[r, c] = ch
         counts[ch - 1] += 1
@@ -282,5 +282,6 @@ def parallel_iteration(cur, nxt, P, pair, byte, prob_nodata, policy, counts, dem
                        TM, cfg, tile, tiles, quotas, seeds_out[:m], cand_cell[:m], cand_to[:m],
                        cand_n[:m])
         seeds_used[0] += int(seeds_out[:m].sum())
-        _accept(cur, nxt, counts, demand, tally, cand_cell[:m], cand_to[:m], cand_n[:m], state)
+        _accept(cur, nxt, counts, demand, tally, cand_cell[:m], cand_to[:m], cand_n[:m], state,
+                cfg.trade)
         left -= int(bc.sum())
